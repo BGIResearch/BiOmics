@@ -51,6 +51,7 @@ py-modules = [
     "cli",
     "drugdiscovery",
     "embedgraph",
+    "entity_align",
     "gpuenv",
     "grace",
     "evaluation_adapters",
@@ -62,6 +63,7 @@ py-modules = [
     "reasoning",
     "renderers",
     "task_contract",
+    "websupplement",
     "workflow",
 ]
 

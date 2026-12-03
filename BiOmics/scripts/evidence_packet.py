@@ -21,10 +21,21 @@ except Exception:  # pragma: no cover
     pd = None
 
 try:
-    from kgpolicy import canonicalize_info_source, load_kg_schema
+    from kgpolicy import (
+        canonicalize_info_source,
+        load_kg_schema,
+        source_quality_tier,
+        source_quality_weight,
+    )
 except Exception:  # pragma: no cover
     def canonicalize_info_source(value: Optional[Any]) -> str:
         return ""
+
+    def source_quality_tier(info_source: Any, catalog: Optional[dict[str, Any]] = None) -> str:
+        return "unknown"
+
+    def source_quality_weight(info_source: Any, catalog: Optional[dict[str, Any]] = None) -> float:
+        return 0.55
 
     def load_kg_schema(schema_file: Optional[str] = None) -> dict[str, Any]:
         path = Path(schema_file) if schema_file else Path(__file__).resolve().parents[1] / "references" / "kg_schema.json"
@@ -34,6 +45,57 @@ try:
     from task_contract import TaskContract
 except Exception:  # pragma: no cover
     TaskContract = None
+
+try:
+    from entity_align import _greek_ascii, is_negative_polarity_row, is_noise_evidence_row
+except Exception:  # pragma: no cover
+    def _greek_ascii(text: str) -> str:
+        return text
+
+    def is_noise_evidence_row(row_or_mapping: Any) -> bool:
+        if not isinstance(row_or_mapping, Mapping):
+            return False
+        cond = " ".join(
+            _clean(row_or_mapping.get(k))
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+            if _clean(row_or_mapping.get(k))
+        ).casefold()
+        return any(tok in cond for tok in ("retracted", "reagent_inducible_system"))
+
+    def is_negative_polarity_row(row_or_mapping: Any) -> bool:
+        if not isinstance(row_or_mapping, Mapping):
+            return False
+        for key in ("evidence.polarity", "evidence_polarity", "polarity"):
+            if _clean(row_or_mapping.get(key)).casefold() == "negative":
+                return True
+        cond = " ".join(
+            _clean(row_or_mapping.get(k))
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+            if _clean(row_or_mapping.get(k))
+        ).casefold()
+        if re.search(r"\bpolarity\s*=\s*negative\b", cond):
+            return True
+        if any(
+            tok in cond
+            for tok in (
+                "no_effect_or_association",
+                "not_supported",
+                "not_associated",
+                "failed_endpoint",
+                "lack_of_efficacy",
+                "trial_terminated",
+                "trial_withdrawn",
+                "trial_stopped",
+                "trial_suspended",
+            )
+        ):
+            return True
+        return bool(
+            re.search(
+                r"(?<![A-Za-z0-9_-])(?<!non )(?<!non_)(?<!no )(?<!not )(?<!without )antagonis(?:m|tic)\b",
+                cond,
+            )
+        )
 
 
 DEFAULT_STRONG_CURATED = {
@@ -108,15 +170,36 @@ SNIPPET_RELATION_CUES = (
     "downregulat",
     "pathway",
     "phenotype",
+    "sensitiz",
+    "sensitivit",
+    "synerg",
+    "suppress",
+    "repurpos",
+    "efficacy",
+    "differenti",
+    "progenitor",
 )
 SNIPPET_NEGATION_PATTERNS = (
-    r"\bno\s+(?:significant\s+)?association\b",
-    r"\bnot\s+(?:significantly\s+)?associated\b",
+    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect)\b",
+    r"\bdo(?:es)?\s+not\s+support\s+(?:the\s+)?(?:use|clinical\s+use|efficacy)\b",
+    r"\bnot\s+(?:significantly\s+)?(?:associated|effective)\b",
     r"\bnot\s+related\b",
     r"\bnot\s+correlated\b",
-    r"\black(?:ed|s)?\s+of\s+association\b",
-    r"\bfailed\s+to\s+(?:show|detect|demonstrate)\b",
+    r"\black(?:ed|s)?\s+of\s+(?:association|efficacy|benefit)\b",
+    r"\bfailed\s+to\s+(?:show|detect|demonstrate|improve|extend)\b",
+    r"\b(?:failed|did\s+not|does\s+not)\s+(?:meet|reach|achieve)\s+(?:its\s+|the\s+)?(?:primary\s+)?endpoint\b",
     r"\bwithout\s+(?:evidence|association)\b",
+    r"\bretract(?:ed|ion)\b",
+    r"\breagent_inducible_system\b",
+    r"\bexpression_of_concern\b",
+    r"\btrial_(?:terminated|withdrawn|stopped|suspended)\b",
+    r"\bpolarity\s*=\s*negative\b",
+    r"\bno_effect_or_association\b",
+    r"\bnot_supported\b",
+    r"\bnot_associated\b",
+    r"\bfailed_endpoint\b",
+    r"\black_of_efficacy\b",
+    r"(?<![A-Za-z0-9_-])(?<!non )(?<!non_)(?<!no )(?<!not )(?<!without )antagonis(?:m|tic)\b",
 )
 HIGH_PRIORITY_RELATIONS = {
     "disease_relation",
@@ -136,6 +219,10 @@ HIGH_RELIABILITY_SOURCES = {
     "PHARMGKB",
     "DRUGBANK",
     "DRUGCENTRAL",
+    "CLINICALTRIALS",
+    "CLINICALTRAILS",
+    "REPODB",
+    "IUPHAR",
     "ORPHANET",
     "MEDGEN",
     "MONDO",
@@ -272,8 +359,8 @@ def _text_contains_term(text: str, term: str) -> bool:
     term = re.sub(r"\s+", " ", _clean(term)).strip()
     if len(term) < 2:
         return False
-    haystack = text.casefold()
-    needle = term.casefold()
+    haystack = _greek_ascii(text).casefold()
+    needle = _greek_ascii(term).casefold()
     if needle in haystack:
         return True
     compact_haystack = re.sub(r"[^a-z0-9]+", "", haystack)
@@ -291,8 +378,29 @@ def _has_relation_cue(text: str) -> bool:
 
 
 def _has_negation_or_contradiction(text: str) -> bool:
-    lowered = text.casefold()
+    lowered = re.sub(r"\s+", " ", text.casefold()).strip()
     return any(re.search(pattern, lowered) for pattern in SNIPPET_NEGATION_PATTERNS)
+
+
+def _condition_and_cautions_text(row: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in (
+        "condition",
+        "path.1.condition",
+        "path.3.condition",
+        "path.5.condition",
+        "cautions",
+        "evidence.cautions",
+    ):
+        if key in row:
+            raw_val = row.get(key)
+            if isinstance(raw_val, (list, tuple, set)):
+                text = " ; ".join(_clean(item) for item in raw_val if _clean(item))
+            else:
+                text = _clean(raw_val)
+            if text:
+                parts.append(text)
+    return " ; ".join(parts)
 
 
 def _task_key(value: Any) -> str:
@@ -366,6 +474,10 @@ def _snippet_supported_weak(
     candidate_terms: list[str],
     candidate_side: str,
 ) -> tuple[bool, str]:
+    if is_noise_evidence_row(fields):
+        return False, "noise evidence (retracted/reagent inducible) is excluded from snippet support"
+    if is_negative_polarity_row(fields):
+        return False, "negative-polarity evidence is excluded from positive snippet support"
     snippet = " ".join(
         _clean(fields.get(key))
         for key in ["original_relation", "evidence_text", "condition"]
@@ -436,10 +548,20 @@ def _relation_priority(relation: Any) -> float:
 
 
 def _source_reliability(info_source: Any) -> float:
-    source = _clean(info_source).upper()
-    if not source:
+    raw = _clean(info_source)
+    if not raw:
         return 0.35
-    if any(token in source for token in HIGH_RELIABILITY_SOURCES):
+    raw_upper = raw.upper()
+    if "WEBSEARCH:" in raw_upper:
+        if any(tok in raw_upper for tok in ("PUBMED", "EUROPEPMC", "CLINICALTRIALS", "CLINICALTRAILS")):
+            return 0.40
+        return 0.22
+    canonical = canonicalize_info_source(raw)
+    source = (canonical or raw).upper()
+    tier = source_quality_tier(raw)
+    if tier in {"curated_clinical", "curated_genetic_association"} or any(
+        token in source for token in HIGH_RELIABILITY_SOURCES
+    ):
         return 1.0
     if any(token in source for token in MEDIUM_RELIABILITY_SOURCES):
         return 0.65
@@ -468,7 +590,7 @@ def _score_option_packet(packet: Mapping[str, Any], required_targets: list[str])
     coverage = 1.0 if not required_targets else len({x.casefold() for x in covered_targets}) / max(1, len(required_targets))
     relation_score = max(_relation_priority(row.get("relation")) for row in rows)
     source_score = max(_source_reliability(row.get("info_source")) for row in rows)
-    stage_score = max(_stage_specificity(row.get("query.stage") or row.get("query_stage")) for row in rows)
+    stage_score = max(_stage_specificity(_row_get(row, ["query.stage", "query_stage"])) for row in rows)
     score = (0.45 * coverage) + (0.25 * relation_score) + (0.15 * source_score) + (0.15 * stage_score)
     return {
         "score": round(score, 4),
@@ -547,9 +669,16 @@ def classify_evidence_row(
     stage_allowed = _candidate_stage_allowed(row, candidate_stage_policy)
     stage = _query_stage(row)
 
-    is_weak = relation in weak_relations or "co_mention" in relation or relation == "mentioned"
+    origin_raw = _norm(_row_get(row, ["evidence.origin", "evidence_origin"]))
+    is_web_origin = (bool(origin_raw) and origin_raw != "kg") or ("websearch:" in fields["info_source"].casefold())
+    is_weak = relation in weak_relations or "co_mention" in relation or relation == "mentioned" or is_web_origin
     is_drop_relation = relation in DROP_RELATIONS
-    is_strong_relation = relation in strong_relations
+    is_strong_relation = (relation in strong_relations) and not is_web_origin
+    cond_and_cautions = _condition_and_cautions_text(row)
+    is_noise = is_noise_evidence_row(row)
+    is_negative = is_negative_polarity_row(row) or (
+        bool(cond_and_cautions) and _has_negation_or_contradiction(cond_and_cautions)
+    )
 
     if is_drop_relation:
         evidence_group = "drop"
@@ -557,32 +686,52 @@ def classify_evidence_row(
         candidate_eligible = False
         reason = f"non-evidence relation: {fields['relation'] or 'missing'}"
     elif is_weak:
-        snippet_supported, snippet_reason = _snippet_supported_weak(
-            fields,
-            scope_terms=scope_terms,
-            candidate_terms=candidate_term_list,
-            candidate_side=candidate_side,
-        )
         if kg_policy in {"curated_only", "no_co_mentioned"} or weak_policy == "drop":
             evidence_group = "drop"
             answer_role = "dropped"
             candidate_eligible = False
             reason = f"weak relation dropped by policy: {fields['relation'] or 'missing'}"
-        elif weak_policy == "snippet_supported" and snippet_supported:
-            evidence_group = "snippet_supported_weak"
-            answer_role = "support_evidence"
-            candidate_eligible = False
-            reason = snippet_reason
-        elif weak_policy == "allow_weak_candidates" and snippet_supported:
-            evidence_group = "snippet_supported_weak"
-            answer_role = "support_evidence"
-            candidate_eligible = False
-            reason = snippet_reason
-        else:
+        elif is_noise:
             evidence_group = "weak_trace"
             answer_role = "weak_trace"
             candidate_eligible = False
-            reason = f"weak trace relation: {fields['relation'] or 'missing'}; {snippet_reason}"
+            reason = f"noise evidence (retracted/reagent inducible) demoted to weak trace: {fields['relation'] or 'missing'}"
+        elif is_negative:
+            evidence_group = "weak_trace"
+            answer_role = "weak_trace"
+            candidate_eligible = False
+            reason = f"negative-polarity evidence demoted to weak trace: {fields['relation'] or 'missing'}"
+        else:
+            snippet_supported, snippet_reason = _snippet_supported_weak(
+                fields,
+                scope_terms=scope_terms,
+                candidate_terms=candidate_term_list,
+                candidate_side=candidate_side,
+            )
+            if weak_policy == "snippet_supported" and snippet_supported:
+                evidence_group = "snippet_supported_weak"
+                answer_role = "support_evidence"
+                candidate_eligible = False
+                reason = snippet_reason
+            elif weak_policy == "allow_weak_candidates" and snippet_supported:
+                evidence_group = "snippet_supported_weak"
+                answer_role = "support_evidence"
+                candidate_eligible = False
+                reason = snippet_reason
+            else:
+                evidence_group = "weak_trace"
+                answer_role = "weak_trace"
+                candidate_eligible = False
+                reason = f"weak trace relation: {fields['relation'] or 'missing'}; {snippet_reason}"
+    elif is_noise or is_negative:
+        evidence_group = "weak_trace"
+        answer_role = "weak_trace"
+        candidate_eligible = False
+        reason = (
+            "noise evidence (retracted/reagent inducible) cannot serve as candidate answer"
+            if is_noise
+            else "negative-polarity evidence cannot serve as positive candidate answer"
+        )
     elif is_strong_relation and type_match and scope_match and candidate_match and stage_allowed:
         evidence_group = "strong_curated"
         answer_role = "candidate_answer"
@@ -663,9 +812,27 @@ def _serialize_row(row: Mapping[str, Any], classification: Mapping[str, Any]) ->
         "query.target_query_mode",
         "query.source_stage",
         "query.info_source_filter",
+        "evidence.origin",
+        "evidence.url",
+        "evidence.pub_year",
+        "evidence.inferred_relation",
+        "evidence.polarity",
+        "evidence_origin",
+        "evidence_url",
+        "pub_year",
+        "evidence_polarity",
+        "evidence_inferred_relation",
+        "inferred_relation",
+        "cautions",
     ]:
-        if key in row and _clean(row.get(key)):
-            out[key] = _clean(row.get(key))
+        if key in row:
+            raw_val = row.get(key)
+            if key == "cautions" and isinstance(raw_val, (list, tuple, set)):
+                cleaned_val = "; ".join(_clean(item) for item in raw_val if _clean(item))
+            else:
+                cleaned_val = _clean(raw_val)
+            if cleaned_val:
+                out[key] = cleaned_val
     return out
 
 
@@ -800,6 +967,18 @@ def build_evidence_packet(
         bool(packet["weak_trace"] or packet["snippet_supported_weak"]) and not packet["strong_curated"]
     )
     co_raw = sum(1 for row in row_list if _norm(extract_evidence_fields(row).get("relation")) == "co_mentioned")
+    web_raw = sum(
+        1
+        for row in row_list
+        if (_norm(_row_get(row, ["evidence.origin", "evidence_origin"])) not in {"", "kg"})
+        or ("websearch:" in _clean(extract_evidence_fields(row).get("info_source")).casefold())
+    )
+    web_supported = sum(
+        1
+        for item in packet["snippet_supported_weak"]
+        if (_norm(_row_get(item, ["evidence.origin", "evidence_origin"])) not in {"", "kg"})
+        or ("websearch:" in _clean(item.get("info_source")).casefold())
+    )
     co_final = sum(
         1
         for item in packet["snippet_supported_weak"]
@@ -810,6 +989,8 @@ def build_evidence_packet(
         {
             "kg_used_rows": len(used_rows),
             "kg_final_answer_sources": sum(1 for row in used_rows if row.get("candidate_eligible")),
+            "web_raw_rows": web_raw,
+            "web_supported_rows": web_supported,
             "co_mentioned_raw_rows": co_raw,
             "co_mentioned_used_rows": co_final,
             "co_mentioned_final_sources": co_final,
@@ -1135,8 +1316,8 @@ def render_prompt_evidence(packet: Mapping[str, Any], max_rows: int = 12) -> str
         tier = row.get("evidence_tier") or "E3"
         lines.append(
             f"- [{tier}] {row.get('source')} --{row.get('relation')}--> {row.get('target')}"
-            f" | source={row.get('info_source') or 'NA'}"
-            f" | text={row.get('evidence_text') or row.get('condition') or 'NA'}"
+            f" | source={_clean(row.get('info_source')) or 'NA'}"
+            f" | text={_row_get(row, ['evidence_text', 'condition']) or 'NA'}"
         )
     return "\n".join(lines)
 

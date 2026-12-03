@@ -9,24 +9,44 @@ import matplotlib.pyplot as plt
 
 
 def _coerce_gene_list(value):
-    """Normalize a CSV cell into a list of gene names."""
-    if isinstance(value, list):
-        return [str(x) for x in value]
-    if isinstance(value, tuple) or isinstance(value, set):
-        return [str(x) for x in value]
-    if pd.isna(value):
-        return []
-    if isinstance(value, str):
+    """Normalize a CSV cell into a deduplicated list of non-empty gene names."""
+    if isinstance(value, (list, tuple, set)):
+        raw_items = list(value)
+    elif pd.isna(value):
+        raw_items = []
+    elif isinstance(value, str):
         text = value.strip()
         if text.startswith("[") and text.endswith("]"):
             try:
                 parsed = ast.literal_eval(text)
                 if isinstance(parsed, (list, tuple, set)):
-                    return [str(x) for x in parsed]
+                    raw_items = list(parsed)
+                else:
+                    raw_items = [text]
             except (SyntaxError, ValueError):
-                pass
-        return [text]
-    return [str(value)]
+                raw_items = [text]
+        else:
+            raw_items = [text]
+    else:
+        raw_items = [value]
+
+    deduped = []
+    seen = set()
+    for item in raw_items:
+        if item is None:
+            continue
+        try:
+            if pd.isna(item):
+                continue
+        except Exception:
+            pass
+        s = str(item).strip()
+        if not s or s.casefold() in {"nan", "none", "null"}:
+            continue
+        if s not in seen:
+            seen.add(s)
+            deduped.append(s)
+    return deduped
 
 
 def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7, leiden_resolution=1, palette='tab10',
@@ -85,20 +105,36 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
     if missing_enrich:
         raise ValueError(f"Missing enrichment columns: {missing_enrich}. "
                         f"Please run brick rk with --enrich option first.")
-    
+
+    if target_entity_type is None:
+        target_entity_type = ['Cell', 'Tissue', 'Disease', 'Phenotype', 'Chemical', 'Process', 'Function',
+                              'Cell_Component', 'Pathway', 'Other']
+    if isinstance(target_entity_type, str):
+        target_entity_type = [target_entity_type]
+
+    # Filter out rows with NaN p-values, empty gene lists, or non-matching target types before UMAP/concat
+    query_target_df['path.2.enrich_pvalue'] = pd.to_numeric(query_target_df['path.2.enrich_pvalue'], errors='coerce')
+    query_target_df['path.2.match_count'] = pd.to_numeric(query_target_df['path.2.match_count'], errors='coerce')
+    query_target_df['path.2.background_count'] = pd.to_numeric(query_target_df['path.2.background_count'], errors='coerce')
+    valid_mask = (
+        query_target_df['path.0.name'].map(len).gt(0)
+        & query_target_df['path.2.name'].notna()
+        & query_target_df['path.2.name'].astype(str).str.strip().ne("")
+        & query_target_df['path.2.enrich_pvalue'].notna()
+        & query_target_df['path.2.background_count'].gt(0)
+        & query_target_df['path.2.type'].isin(target_entity_type)
+    )
+    query_target_df = query_target_df.loc[valid_mask].reset_index(drop=True)
+    if query_target_df.empty:
+        raise ValueError("No valid enrichment rows with finite p-values, non-empty genes, and matching target_entity_type.")
+
     gene_nodes_df = set()
     for x in query_target_df['path.0.name']:
         for y in x:
             gene_nodes_df.add(y)
 
-    gene_nodes_df = pd.DataFrame({'gene': list(gene_nodes_df)})
+    gene_nodes_df = pd.DataFrame({'gene': sorted(gene_nodes_df)})
     gene_nodes_df.set_index('gene', inplace=True)
-
-    if target_entity_type is None:
-        target_entity_type = ['Cell', 'Tissue', 'Disease', 'Phenotype', 'Chemical', 'Process', 'Function',
-                              'Cell_Component', 'Pathway']
-    if isinstance(target_entity_type, str):
-        target_entity_type = [target_entity_type]
 
     if adata_graph is None:
         adata = sc.AnnData(obs=gene_nodes_df)
@@ -116,19 +152,17 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
                     tmp.loc[b, a] += 1
                     tmp.loc[a, b] += 1
 
+        effective_neighbors = max(1, min(int(n_neighbors), max(1, adata.shape[0] - 1)))
         for x in tmp:
-            top_gene = tmp.sort_values(x, ascending=False).head(n_neighbors).index
-            tmp.loc[[x not in top_gene for x in tmp.index], x] = 0
+            top_gene = tmp.sort_values(x, ascending=False).head(effective_neighbors).index
+            tmp.loc[[g not in top_gene for g in tmp.index], x] = 0
 
-        # tmp[tmp < min_edge_weight] = 0
         tmp = sparse.csr_array(tmp)
-
-        # tmp = tmp/tmp.max()
 
         adata.obsp['connectivities'] = tmp
         adata.uns['neighbors'] = {'connectivities_key': 'connectivities',
                                   'distances_key': 'distances',
-                                  'params': {'n_neighbors': n_neighbors,
+                                  'params': {'n_neighbors': effective_neighbors,
                                              'method': 'umap',
                                              'random_state': 0,
                                              'metric': 'euclidean'}}
@@ -136,16 +170,32 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
         gl = list(gene_nodes_df.index)
         gl_emb = adata_graph[gl].X
         adata = sc.AnnData(X=gl_emb, obs=gene_nodes_df)
-        sc.pp.neighbors(adata, n_neighbors=n_neighbors, )
+        effective_neighbors = max(1, min(int(n_neighbors), max(1, adata.shape[0] - 1)))
+        sc.pp.neighbors(adata, n_neighbors=effective_neighbors)
 
-    sc.tl.umap(adata)
-    sc.tl.leiden(
-        adata,
-        resolution=leiden_resolution,
-        flavor='igraph',
-        directed=False,
-        n_iterations=2,
-    )
+    if adata.n_obs >= 4:
+        try:
+            sc.tl.umap(adata)
+        except Exception:
+            angles = np.linspace(0, 2 * np.pi, adata.n_obs, endpoint=False)
+            adata.obsm['X_umap'] = np.column_stack([np.cos(angles), np.sin(angles)])
+    else:
+        angles = np.linspace(0, 2 * np.pi, max(1, adata.n_obs), endpoint=False)[:adata.n_obs]
+        adata.obsm['X_umap'] = np.column_stack([np.cos(angles), np.sin(angles)])
+
+    if adata.n_obs >= 2:
+        try:
+            sc.tl.leiden(
+                adata,
+                resolution=leiden_resolution,
+                flavor='igraph',
+                directed=False,
+                n_iterations=2,
+            )
+        except Exception:
+            adata.obs['leiden'] = pd.Categorical(['0'] * adata.n_obs)
+    else:
+        adata.obs['leiden'] = pd.Categorical(['0'] * adata.n_obs)
 
     # color map
     def _rgb_to_hex(rgb):
@@ -180,11 +230,18 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
         b = int(hex_code[4:6], 16)
         return (r / 255, g / 255, b / 255)
 
-    colors = matplotlib.colormaps.get_cmap(palette)
-    colors = [_rgb_to_hex([int(y * 255) for y in x]) for x in colors.colors]
+    cmap = matplotlib.colormaps.get_cmap(palette)
+    if hasattr(cmap, "colors"):
+        palette_rgb = list(cmap.colors)
+    else:
+        palette_rgb = [cmap(v)[:3] for v in np.linspace(0.0, 1.0, 10)]
+    colors = [_rgb_to_hex([int(y * 255) for y in x[:3]]) for x in palette_rgb]
 
-    leiden2colors = {x: y for x, y in zip(adata.obs['leiden'].unique(), colors)}
-    target_type2colors = {x: y for x, y in zip(query_target_df['path.2.type'].unique(), colors[::-1])}
+    leiden_clusters = list(adata.obs['leiden'].unique())
+    leiden2colors = {x: colors[idx % len(colors)] for idx, x in enumerate(leiden_clusters)}
+    rev_colors = colors[::-1]
+    target_types = list(query_target_df['path.2.type'].unique())
+    target_type2colors = {x: rev_colors[idx % len(rev_colors)] for idx, x in enumerate(target_types)}
 
     def _add_Arc(ax, radius, theta, length=2, color='black'):
         """ 
@@ -258,8 +315,7 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
         tmp_df['theta_adj'] = new_theta
         tmp_df['theta_delta'] = tmp_df['theta'] - tmp_df['theta_adj']
         tmp_df['theta_adj'] = tmp_df['theta_adj'] + tmp_df['theta_delta'].mean()
-        target2theta_adj = {x: y for x, y in zip(tmp_df['path.2.name'], tmp_df['theta_adj'])}
-        query_target_df['theta_adj'] = [target2theta_adj[x] for x in query_target_df['path.2.name']]
+        query_target_df['theta_adj'] = tmp_df['theta_adj'].reindex(query_target_df.index)
         return query_target_df
 
     fig, ax = plt.subplots(1, figsize=(6, 6))
@@ -268,6 +324,7 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
     pos = adata.obsm['X_umap'].T
     pos_center = pos.mean(axis=1, keepdims=True)
     pos_ptp = np.abs(pos - pos_center).max(axis=1, keepdims=True)
+    pos_ptp = np.where(pos_ptp == 0, 1.0, pos_ptp)
     pos = (pos - pos_center) / pos_ptp
     gene2pos = {x: y for x, y in zip(adata.obs_names, pos.T)}
 
@@ -277,6 +334,8 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
     for i, x in query_target_df.groupby('path.2.type'):
         if i in target_entity_type:
             df_count_concat.append(x.sort_values('path.2.enrich_pvalue', ascending=True).head(top_k))
+    if not df_count_concat:
+        raise ValueError("No rows matched target_entity_type after filtering.")
     query_target_df = pd.concat(df_count_concat)
 
     query_target_df['source_length_scaled'] = query_target_df['path.2.match_count'] / query_target_df[
@@ -299,13 +358,21 @@ def radial_enrich_plot(query_target_df, adata_graph=None, n_neighbors=3, top_k=7
     #
     query_target_df['c'] = [target_type2colors[x] for x in query_target_df['path.2.type']]
 
+    max_pval = query_target_df['path.2.enrich_pvalue'].max()
+    max_scaled = query_target_df['source_length_scaled'].max()
     for _, row in query_target_df.iterrows():
         tmp_x = row['x']
         tmp_y = row['y']
         tmp_s = row['path.2.name']
-        tmp_alpha = 1 - (0.8 / query_target_df['path.2.enrich_pvalue'].max()) * row['path.2.enrich_pvalue']
+        if pd.isna(max_pval) or max_pval <= 0:
+            tmp_alpha = 1.0
+        else:
+            tmp_alpha = max(0.05, min(1.0, 1 - (0.8 / max_pval) * row['path.2.enrich_pvalue']))
         tmp_theta = row['theta_adj']
-        tmp_length = row['source_length_scaled'] / query_target_df['source_length_scaled'].max()
+        if pd.isna(max_scaled) or max_scaled <= 0:
+            tmp_length = 0.0
+        else:
+            tmp_length = row['source_length_scaled'] / max_scaled
         tmp_color = row['c']
 
         # add target entity

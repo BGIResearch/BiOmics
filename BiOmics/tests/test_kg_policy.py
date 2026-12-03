@@ -13,8 +13,14 @@ from kgpolicy import (
     KNOWN_KG_RELATIONS,
     STRONG_CURATED_RELATIONS,
     WEAK_TRACE_RELATIONS,
+    canonicalize_info_source,
+    canonicalize_info_sources,
+    expand_info_source_filter,
+    normalize_query_info_sources,
     resolve_relation_aliases,
     select_kg_policy,
+    source_quality_tier,
+    source_quality_weight,
 )
 
 
@@ -290,8 +296,9 @@ def test_querygraph_api_payload_uses_live_info_source_key(monkeypatch):
         relation_info_source=["DrugBank"],
         limit_number=1,
     )
-    assert captured["info_source"] == ["DrugBank"]
-    assert "relation_info_source" not in captured
+    # Live FastAPI /v1/relation contract uses relation_info_source (scripts/querygraph.py:943, references/kg_data_sources.md:13).
+    assert captured["relation_info_source"] == ["DrugBank"]
+    assert "info_source" not in captured
 
 
 def test_query_relation_drops_associated_with_before_api(monkeypatch):
@@ -551,3 +558,268 @@ def test_enrichment_workflow_lets_policy_choose_relations(tmp_path):
     assert "pharmaco_effect_on,interact_with,regulated" in commands
     assert "causally_related_to,disease_relation,participate_in" in commands
     assert "marker_of" not in commands
+
+
+def test_auto_policy_prioritizes_drug_intent_for_chemical_queries():
+    for kwargs in [
+        {"question": None, "source_type": "Chemical", "target_type": "Disease"},
+        {
+            "question": "Does Niclosamide treat disease phenotype or symptom?",
+            "source_type": "Chemical",
+            "target_type": "Disease",
+        },
+        {"question": None, "source_type": "Chemical", "target_type": "Phenotype"},
+        {"question": None, "source_type": "Chemical", "target_type": "Protein"},
+        {"question": "Does Niclosamide regulate STAT3?", "source_type": "Chemical", "target_type": "Gene"},
+        {"question": None, "source_type": "Disease", "target_type": "Chemical"},
+    ]:
+        policy = select_kg_policy(kg_policy="auto", **kwargs)
+        assert policy["intent"] == "drug_target_or_repositioning"
+        for src in ("ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS", "REPODB", "DrugBank", "DrugCentral"):
+            assert src in policy["primary_info_sources"]
+
+    chem_open = select_kg_policy(source_type="Chemical", target_type=None, kg_policy="auto")
+    assert chem_open["intent"] == "drug_target_or_repositioning"
+    assert chem_open["target_type"] is None
+    assert chem_open["broad_query"] is False
+
+    gene_disease = select_kg_policy(source_type="Gene", target_type="Disease", kg_policy="auto")
+    assert gene_disease["intent"] == "disease_gene_or_variant"
+
+    explicit_task = select_kg_policy(
+        source_type="Chemical",
+        target_type="Disease",
+        task="disease",
+        kg_policy="auto",
+    )
+    assert explicit_task["intent"] == "disease_gene_or_variant"
+
+
+def test_querygraph_dry_run_chemical_disease_auto_policy():
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPTS / "querygraph.py"),
+            "Niclosamide",
+            "--st",
+            "Chemical",
+            "--tt",
+            "Disease",
+            "--kg-policy",
+            "auto",
+            "--dry-run-plan",
+        ],
+        cwd=str(ROOT),
+        env=_subprocess_env(),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    plan = json.loads(result.stdout)
+    assert plan["policy"]["intent"] == "drug_target_or_repositioning"
+    assert "pharmaco_effect_on" in plan["relations"]
+    for src in ("ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS", "REPODB"):
+        assert src in plan["info_sources"]
+
+
+def test_expand_info_source_filter_preserves_case_distinct_aliases(monkeypatch):
+    import querygraph
+
+    dc_list = expand_info_source_filter(["DrugCentral", "DRUGCENTRAL"])
+    assert "DrugCentral" in dc_list
+    assert "DRUGCENTRAL" in dc_list
+
+    dc_single = expand_info_source_filter("DrugCentral")
+    assert "DrugCentral" in dc_single
+    assert "DRUGCENTRAL" in dc_single
+
+    ct_list = expand_info_source_filter(["ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS"])
+    for expected in ("ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS", "CLINICALTRIALS", "ClinicalTrials.gov"):
+        assert expected in ct_list
+
+    assert "REPODB" in expand_info_source_filter("REPODB")
+
+    intact_list = expand_info_source_filter(["IntAct", "INTACT"])
+    assert "IntAct" in intact_list
+    assert "INTACT" in intact_list
+
+    for single_intact in ("IntAct", "INTACT"):
+        expanded_intact = expand_info_source_filter(single_intact)
+        assert "IntAct" in expanded_intact
+        assert "INTACT" in expanded_intact
+
+    captured = {}
+
+    class DummyResponse:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"success": True, "data": {"rows": [], "columns": []}}
+
+    def fake_post_api(url, payload):
+        captured.update(payload)
+        return DummyResponse()
+
+    monkeypatch.setattr(querygraph, "_post_api", fake_post_api)
+    querygraph.query_relation(
+        source_entity_set=["Niclosamide"],
+        source_entity_type="Chemical",
+        relation_info_source=["DrugCentral", "DRUGCENTRAL", "ClinicalTrials"],
+        limit_number=1,
+    )
+    for expected in ("DrugCentral", "DRUGCENTRAL", "ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS"):
+        assert expected in captured["relation_info_source"]
+
+
+def test_canonicalize_and_tier_clinical_and_drug_sources_case_insensitive():
+    for raw_ct in (
+        "CLINICALTRAILS:NCT01234567",
+        "CLINICALTRIALS:NCT01234567",
+        "clinicaltrails:nct99",
+        "['ClinicalTrials', 'ClinicalTrails', 'CLINICALTRAILS:NCT1']",
+    ):
+        assert canonicalize_info_source(raw_ct) == "ClinicalTrials"
+
+    for raw_dc in ("DRUGCENTRAL", "drugcentral", "['DrugCentral', 'DRUGCENTRAL']"):
+        assert canonicalize_info_source(raw_dc) == "DrugCentral"
+
+    for raw_repodb in ("REPODB", "repodb", "repoDB"):
+        assert canonicalize_info_source(raw_repodb) == "REPODB"
+
+    assert canonicalize_info_source("WebSearch:ClinicalTrials") == "WebSearch:ClinicalTrials"
+
+    minimal_catalog = {
+        "source_quality_tiers": {
+            "curated_clinical": ["ClinicalTrials", "DrugCentral", "REPODB"],
+            "web_literature": ["WebSearch:ClinicalTrials"],
+        }
+    }
+    for token in (
+        "['CLINICALTRAILS:NCT01234567']",
+        "CLINICALTRIALS:NCT999",
+        "DRUGCENTRAL",
+        "drugcentral",
+        "REPODB",
+        "repodb",
+    ):
+        assert source_quality_tier(token) == "curated_clinical"
+        assert source_quality_weight(token) == 1.0
+        assert source_quality_tier(token, catalog=minimal_catalog) == "curated_clinical"
+
+    assert source_quality_tier("['WebSearch:ClinicalTrials']") == "web_literature"
+
+
+def test_chemical_auto_routing_dominates_disease_keyword_saturation():
+    policy = select_kg_policy(
+        question="disease phenotype variant mutation causal pathogenic symptom gwas",
+        source_type="Chemical",
+        target_type="Disease",
+        kg_policy="auto",
+    )
+    assert policy["intent"] == "drug_target_or_repositioning"
+
+    explicit_task = select_kg_policy(
+        question="disease phenotype variant mutation causal pathogenic symptom gwas",
+        source_type="Chemical",
+        target_type="Disease",
+        task="disease",
+        kg_policy="auto",
+    )
+    assert explicit_task["intent"] == "disease_gene_or_variant"
+
+    gene_disease = select_kg_policy(
+        question="disease phenotype variant mutation",
+        source_type="Gene",
+        target_type="Disease",
+        kg_policy="auto",
+    )
+    assert gene_disease["intent"] == "disease_gene_or_variant"
+
+
+def test_select_kg_policy_preserves_case_distinct_info_sources():
+    policy_str = select_kg_policy(
+        source_type="Protein",
+        target_type="Protein",
+        info_source="IntAct,INTACT",
+        kg_policy="auto",
+    )
+    assert policy_str["info_sources"] == ["IntAct", "INTACT"]
+
+    policy_list = select_kg_policy(
+        source_type="Protein",
+        target_type="Protein",
+        info_source=["IntAct", "INTACT"],
+        kg_policy="auto",
+    )
+    assert policy_list["info_sources"] == ["IntAct", "INTACT"]
+
+    policy_dc = select_kg_policy(
+        source_type="Chemical",
+        target_type="Disease",
+        info_source=["DrugCentral", "drugcentral"],
+        kg_policy="auto",
+    )
+    assert policy_dc["info_sources"] == ["DrugCentral"]
+
+
+def test_canonicalize_info_sources_collapses_case_variants_without_breaking_raw_policy_filters():
+    assert canonicalize_info_sources(["DrugBank", "drugbank"]) == ["DrugBank"]
+    assert canonicalize_info_sources(["drugbank", "DrugBank"]) == ["DrugBank"]
+    assert canonicalize_info_sources(["DrugCentral", "drugcentral"]) == ["DrugCentral"]
+    assert canonicalize_info_sources(["DrugCentral", "DRUGCENTRAL"]) == ["DrugCentral"]
+    assert canonicalize_info_sources(["IntAct", "INTACT"]) == ["IntAct"]
+    assert canonicalize_info_sources(["ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS"]) == ["ClinicalTrials"]
+    assert canonicalize_info_sources(["TRRUST", "trrust"]) == ["TRRUST"]
+    assert canonicalize_info_sources(["CustomSrc", "customsrc"]) == ["CustomSrc"]
+
+    assert normalize_query_info_sources(["IntAct", "INTACT"]) == ["IntAct", "INTACT"]
+    assert normalize_query_info_sources(["DrugCentral", "DRUGCENTRAL"]) == ["DrugCentral", "DRUGCENTRAL"]
+    assert normalize_query_info_sources(["DrugBank", "drugbank"]) == ["DrugBank"]
+    assert normalize_query_info_sources(["CustomSrc", "customsrc"]) == ["CustomSrc"]
+
+    assert (
+        select_kg_policy(
+            source_type="Protein",
+            target_type="Protein",
+            info_source="IntAct,INTACT",
+            kg_policy="auto",
+        )["info_sources"]
+        == ["IntAct", "INTACT"]
+    )
+    assert (
+        select_kg_policy(
+            source_type="Protein",
+            target_type="Protein",
+            info_source=["IntAct", "INTACT"],
+            kg_policy="auto",
+        )["info_sources"]
+        == ["IntAct", "INTACT"]
+    )
+    assert (
+        select_kg_policy(
+            source_type="Chemical",
+            target_type="Disease",
+            info_source=["DrugCentral", "drugcentral"],
+            kg_policy="auto",
+        )["info_sources"]
+        == ["DrugCentral"]
+    )
+    assert (
+        select_kg_policy(
+            source_type="Chemical",
+            target_type="Disease",
+            info_source=["DrugBank", "drugbank"],
+            kg_policy="auto",
+        )["info_sources"]
+        == ["DrugBank"]
+    )
+    assert (
+        select_kg_policy(
+            source_type="Chemical",
+            target_type="Disease",
+            info_source=["drugbank"],
+            kg_policy="auto",
+        )["info_sources"]
+        == ["DrugBank"]
+    )

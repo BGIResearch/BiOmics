@@ -10,6 +10,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from typing import Callable, List, Optional, Union
 import pandas as pd
 import requests
@@ -17,19 +18,61 @@ import requests
 try:
     from kgpolicy import (
         KG_POLICY_CHOICES,
-        canonicalize_info_sources,
         expand_info_source_filter,
         load_kg_schema,
+        normalize_query_info_sources,
         resolve_relation_aliases,
         select_kg_policy,
     )
 except Exception:  # pragma: no cover - keeps qr usable if policy module is unavailable
     KG_POLICY_CHOICES = ("manual", "auto", "source-scoped", "direct", "multihop", "off")
-    canonicalize_info_sources = None
     expand_info_source_filter = None
     load_kg_schema = None
+    normalize_query_info_sources = None
     resolve_relation_aliases = None
     select_kg_policy = None
+
+try:
+    from entity_align import (
+        CASE_EXPANDABLE_TYPES,
+        canonicalize_entity_type,
+        expand_case_variants,
+        merge_case_equivalent_nodes,
+    )
+except Exception:  # pragma: no cover - keeps qr usable if entity_align is unavailable
+    CASE_EXPANDABLE_TYPES = frozenset()
+    canonicalize_entity_type = None
+    expand_case_variants = None
+    merge_case_equivalent_nodes = None
+
+try:
+    from websupplement import (
+        DEFAULT_WEB_MAX_ENTITIES,
+        DEFAULT_WEB_MAX_RESULTS,
+        DEFAULT_WEB_MIN_KG_STRONG,
+        DEFAULT_WEB_MODE,
+        DEFAULT_WEB_PROVIDERS,
+        DEFAULT_WEB_PROXY_MODE,
+        DEFAULT_WEB_TIMEOUT,
+        WEB_MODE_CHOICES,
+        WEB_PROXY_CHOICES,
+        normalize_web_mode,
+        resolve_web_providers,
+        supplement_kg_results,
+    )
+except Exception:  # pragma: no cover - keeps qr usable if websupplement is absent
+    DEFAULT_WEB_MAX_ENTITIES = 5
+    DEFAULT_WEB_MAX_RESULTS = 5
+    DEFAULT_WEB_MIN_KG_STRONG = 1
+    DEFAULT_WEB_MODE = "off"
+    DEFAULT_WEB_PROVIDERS = "auto"
+    DEFAULT_WEB_PROXY_MODE = "auto"
+    DEFAULT_WEB_TIMEOUT = 12.0
+    WEB_MODE_CHOICES = ("off", "on-sparse", "always", "auto")
+    WEB_PROXY_CHOICES = ("auto", "env", "direct")
+    normalize_web_mode = None
+    resolve_web_providers = None
+    supplement_kg_results = None
 
 # brick KG API configuration.
 API_BASE_URL = os.getenv("BRICK_API_BASE_URL", "https://biomics.dcs.cloud/api")
@@ -118,11 +161,11 @@ def _extract_entities_from_text(text: str) -> List[str]:
 
             entities.append(entity)
 
-    # Remove duplicates while preserving order
+    # Remove exact-case duplicates while preserving order
     seen = set()
     unique_entities = []
     for e in entities:
-        key = e.lower()
+        key = e
         if key not in seen:
             seen.add(key)
             unique_entities.append(e)
@@ -143,10 +186,10 @@ def _extract_entities_from_lines(text: str) -> List[str]:
     entities = []
     seen = set()
     for raw_line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
-        entity = raw_line.strip().lstrip("\ufeff")
+        entity = raw_line.lstrip("\ufeff").strip()
         if not entity:
             continue
-        key = entity.casefold()
+        key = entity
         if key in seen:
             continue
         seen.add(key)
@@ -294,6 +337,66 @@ def _as_entity_list(value: Optional[Union[str, List[str]]]) -> Optional[List[str
     return list(value)
 
 
+def _is_single_token_mixed_case_symbol(text: str) -> bool:
+    """Protect identifier-like tokens such as DiseaseX, DrugA, HepG2, or HeLa."""
+    stripped = str(text or "").strip()
+    if not stripped or any(ch.isspace() for ch in stripped):
+        return False
+    return any(ch.isupper() for ch in stripped[1:])
+
+
+def _expand_kg_query_entities(
+    entities: Optional[List[str]],
+    entity_type: Optional[str],
+) -> Optional[List[str]]:
+    """Expand safe case variants for Chemical / ordinary noun entities when querying KG."""
+    if entities is None:
+        return None
+    if expand_case_variants is None or not entity_type:
+        return list(entities)
+    out: List[str] = []
+    seen: set[str] = set()
+    for ent in entities:
+        cleaned = str(ent or "").strip()
+        if not cleaned:
+            continue
+        if _is_single_token_mixed_case_symbol(cleaned):
+            candidates = [cleaned]
+        else:
+            candidates = expand_case_variants([cleaned], entity_type)
+        for cand in candidates:
+            if cand not in seen:
+                seen.add(cand)
+                out.append(cand)
+    return out
+
+
+def _dedupe_web_source_entities(
+    entities: Optional[List[str]],
+    entity_type: Optional[str],
+) -> List[str]:
+    """Deduplicate case-equivalent source entities for WebSearch without collapsing Genes/Proteins."""
+    if not entities:
+        return []
+    canon_type = (
+        canonicalize_entity_type(entity_type)
+        if (canonicalize_entity_type is not None and entity_type)
+        else ""
+    )
+    case_fold_dedup = bool(canon_type and canon_type in CASE_EXPANDABLE_TYPES)
+    out: List[str] = []
+    seen: set[str] = set()
+    for ent in entities:
+        cleaned = str(ent or "").strip()
+        if not cleaned:
+            continue
+        key = cleaned.casefold() if case_fold_dedup else cleaned
+        if key not in seen:
+            seen.add(key)
+            out.append(cleaned)
+    return out
+
+
 def build_fallback_query_plan(
     source_entity_set: Union[str, List[str]],
     target_entity_set: Optional[Union[str, List[str]]] = None,
@@ -305,16 +408,18 @@ def build_fallback_query_plan(
     enable_fallback: bool = True,
 ) -> dict:
     """Build schema-aware fallback stages without calling the KG API."""
-    source_entities = _as_entity_list(source_entity_set) or []
-    target_entities = _as_entity_list(target_entity_set)
-    target_entities_for_query, target_query_mode = decide_target_mode(target_entities, target_mode)
+    primary_source_entities = _as_entity_list(source_entity_set) or []
+    primary_target_entities = _as_entity_list(target_entity_set)
+    target_entities_for_query, target_query_mode = decide_target_mode(primary_target_entities, target_mode)
+    expanded_source_entities = _expand_kg_query_entities(primary_source_entities, source_entity_type) or []
+    expanded_target_entities = _expand_kg_query_entities(target_entities_for_query, target_entity_type)
     resolved_relation, unknown_relations, relation_aliases = resolve_query_relations(relation, schema_file=kg_schema)
 
     stages = [
         {
             "stage": "initial",
-            "source_entity_set": source_entities,
-            "target_entity_set": target_entities_for_query,
+            "source_entity_set": expanded_source_entities,
+            "target_entity_set": expanded_target_entities,
             "relation": resolved_relation,
             "source_entity_type": source_entity_type,
             "target_entity_type": target_entity_type,
@@ -323,45 +428,46 @@ def build_fallback_query_plan(
     if enable_fallback and resolved_relation is not None:
         stages.append({
             "stage": "fallback_no_relation",
-            "source_entity_set": source_entities,
-            "target_entity_set": target_entities_for_query,
+            "source_entity_set": expanded_source_entities,
+            "target_entity_set": expanded_target_entities,
             "relation": None,
             "source_entity_type": source_entity_type,
             "target_entity_type": target_entity_type,
         })
-    if enable_fallback and target_entities_for_query is not None and target_entity_type:
+    if enable_fallback and expanded_target_entities is not None and target_entity_type:
         stages.append({
             "stage": "fallback_relax_target_type",
-            "source_entity_set": source_entities,
-            "target_entity_set": target_entities_for_query,
+            "source_entity_set": expanded_source_entities,
+            "target_entity_set": expanded_target_entities,
             "relation": resolved_relation,
             "source_entity_type": source_entity_type,
             "target_entity_type": None,
         })
-    if enable_fallback and target_entities_for_query is not None:
+    if enable_fallback and expanded_target_entities is not None:
         stages.append({
             "stage": "fallback_drop_target",
-            "source_entity_set": source_entities,
+            "source_entity_set": expanded_source_entities,
             "target_entity_set": None,
             "relation": resolved_relation,
             "source_entity_type": source_entity_type,
             "target_entity_type": target_entity_type,
         })
-    if enable_fallback and target_entities_for_query is not None and target_entity_type and resolved_relation is not None:
+    if enable_fallback and expanded_target_entities is not None and target_entity_type and resolved_relation is not None:
         stages.append({
             "stage": "fallback_drop_target_no_relation",
-            "source_entity_set": source_entities,
+            "source_entity_set": expanded_source_entities,
             "target_entity_set": None,
             "relation": None,
             "source_entity_type": source_entity_type,
             "target_entity_type": target_entity_type,
         })
 
-    preview_fields = ["stage", "target_entity_set", "relation", "source_entity_type", "target_entity_type"]
+    preview_fields = ["stage", "source_entity_set", "target_entity_set", "relation", "source_entity_type", "target_entity_type"]
     return {
-        "source_entities_preview": source_entities[:10],
-        "target_entities_preview": (target_entities or [])[:10],
-        "target_entities_for_query_preview": (target_entities_for_query or [])[:10],
+        "source_entities_preview": primary_source_entities[:10],
+        "source_entities_for_query_preview": expanded_source_entities[:10],
+        "target_entities_preview": (primary_target_entities or [])[:10],
+        "target_entities_for_query_preview": (expanded_target_entities or [])[:10],
         "target_query_mode": target_query_mode,
         "relations": resolved_relation,
         "unknown_relations": unknown_relations,
@@ -391,6 +497,17 @@ def query_relation_with_fallback(
     return_diagnostics: bool = False,
     stop_condition: str = "nonempty",
     candidate_evaluator: Optional[Callable[[pd.DataFrame], bool]] = None,
+    question: Optional[str] = None,
+    task: Optional[str] = None,
+    web_mode: str = "off",
+    web_supplement: bool = False,
+    web_providers: str = DEFAULT_WEB_PROVIDERS,
+    web_max_entities: int = DEFAULT_WEB_MAX_ENTITIES,
+    web_max_results: int = DEFAULT_WEB_MAX_RESULTS,
+    web_min_kg_strong: int = DEFAULT_WEB_MIN_KG_STRONG,
+    web_year_from: Optional[int] = None,
+    web_timeout: float = DEFAULT_WEB_TIMEOUT,
+    web_proxy_mode: str = DEFAULT_WEB_PROXY_MODE,
 ) -> Union[pd.DataFrame, tuple[pd.DataFrame, dict]]:
     """Run schema-aware KG retrieval with conservative fallback stages.
 
@@ -419,6 +536,7 @@ def query_relation_with_fallback(
     stopped_by = None
 
     multi_hop = _normalize_multi_hop(multi_hop)
+    kg_t0 = time.monotonic()
     for stage in plan["_stages"]:
         try:
             df_stage = query_relation(
@@ -474,6 +592,9 @@ def query_relation_with_fallback(
                     stopped_by = "candidate_eligible"
                     break
 
+    if not selected_df.empty and merge_case_equivalent_nodes is not None:
+        selected_df = merge_case_equivalent_nodes(selected_df)
+
     selected_meta = selected_meta or {"stage": None, "row_count": 0, "error": None}
     if stopped_by is None:
         stopped_by = "exhausted_stages"
@@ -497,7 +618,59 @@ def query_relation_with_fallback(
         "fallback_drop_target_nonempty": any(item.get("stage") == "fallback_drop_target" and item.get("row_count", 0) > 0 for item in stage_results),
         "fallback_no_relation_nonempty": any(item.get("stage") == "fallback_no_relation" and item.get("row_count", 0) > 0 for item in stage_results),
         "fallback_enabled": enable_fallback,
+        "kg_elapsed_seconds": round(time.monotonic() - kg_t0, 3),
     }
+
+    if supplement_kg_results is not None and normalize_web_mode is not None:
+        eff_web_mode = normalize_web_mode(web_mode, web_supplement=web_supplement)
+        if eff_web_mode != "off":
+            primary_sources = _as_entity_list(source_entity_set) or []
+            primary_targets = _as_entity_list(target_entity_set)
+            web_source_entities = _dedupe_web_source_entities(primary_sources, source_entity_type)
+            web_target_entities = (
+                _dedupe_web_source_entities(primary_targets, target_entity_type)
+                if primary_targets is not None
+                else None
+            )
+            selected_df, web_diag = supplement_kg_results(
+                source_entities=web_source_entities,
+                kg_df=selected_df,
+                target_entities=web_target_entities,
+                relation=plan["relations"],
+                source_entity_type=source_entity_type,
+                target_entity_type=target_entity_type,
+                question=question,
+                task=task,
+                web_mode=eff_web_mode,
+                web_supplement=web_supplement,
+                web_providers=web_providers,
+                web_max_entities=web_max_entities,
+                web_max_results=web_max_results,
+                web_min_kg_strong=web_min_kg_strong,
+                web_year_from=web_year_from,
+                web_timeout=web_timeout,
+                web_proxy_mode=web_proxy_mode,
+                kg_cypher_fn=query_cypher,
+                kg_relation_fn=_query_relation_single_batch,
+            )
+            if not selected_df.empty:
+                if "query.target_query_mode" not in selected_df.columns:
+                    selected_df["query.target_query_mode"] = plan["target_query_mode"]
+                else:
+                    selected_df["query.target_query_mode"] = selected_df["query.target_query_mode"].fillna(
+                        plan["target_query_mode"]
+                    )
+                if merge_case_equivalent_nodes is not None:
+                    raw_web_attr = selected_df.attrs.get("raw_web_rows")
+                    selected_df = merge_case_equivalent_nodes(selected_df)
+                    if raw_web_attr is not None:
+                        selected_df.attrs["raw_web_rows"] = raw_web_attr
+            diagnostics["web_supplement"] = web_diag
+            if web_diag.get("web_rows_added", 0) > 0 and not diagnostics.get("selected_stage"):
+                diagnostics["selected_stage"] = "web_supplement"
+        else:
+            diagnostics["web_supplement"] = {"web_mode": "off", "web_triggered": False, "web_rows_added": 0}
+
     return (selected_df, diagnostics) if return_diagnostics else selected_df
 
 
@@ -594,6 +767,10 @@ def _preferred_output_columns(df: pd.DataFrame, hops: int = 1) -> List[str]:
             if col in df.columns and col not in preferred:
                 preferred.append(col)
 
+    for extra_col in ("evidence.origin", "evidence.inferred_relation", "evidence.polarity", "evidence.pub_year", "evidence.url"):
+        if extra_col in df.columns and extra_col not in preferred:
+            preferred.append(extra_col)
+
     if preferred:
         return preferred
 
@@ -658,13 +835,26 @@ def query_shortest_path_api(
     """
     url = f"{API_BASE_URL}/v1/shortest_path"
     hop_payload = list(multi_hop) if isinstance(multi_hop, tuple) else multi_hop
+    raw_sources = list(source_entities or [])
+    raw_targets = list(target_entities or [])
+    explicit_case_pairs = {
+        frozenset((s, t))
+        for s in raw_sources
+        for t in raw_targets
+        if s != t and s.casefold() == t.casefold()
+    }
+    expanded_sources = _expand_kg_query_entities(raw_sources, source_entity_type) or []
+    expanded_targets = _expand_kg_query_entities(raw_targets, target_entity_type) or []
+
     frames = []
     seen_pairs = set()  # unordered pairs already queried (shortestPath is undirected)
-    for src in source_entities:
+    for src in expanded_sources:
         pending = []
-        for tgt in target_entities:
+        for tgt in expanded_targets:
             key = frozenset((src, tgt))
             if tgt == src or key in seen_pairs:
+                continue
+            if src.casefold() == tgt.casefold() and key not in explicit_case_pairs:
                 continue
             seen_pairs.add(key)
             pending.append(tgt)
@@ -693,7 +883,10 @@ def query_shortest_path_api(
         print(f"  shortest_path[{src}]: {len(rows)} row(s)")
     if not frames:
         return pd.DataFrame()
-    return pd.concat(frames, ignore_index=True)
+    combined_df = pd.concat(frames, ignore_index=True)
+    if not combined_df.empty and merge_case_equivalent_nodes is not None:
+        combined_df = merge_case_equivalent_nodes(combined_df)
+    return combined_df
 
 
 def query_relation(
@@ -893,8 +1086,8 @@ def _query_relation_single_batch(
 
 def _apply_kg_query_policy(args, relations, info_sources):
     """Resolve source/relation/hop policy without overwriting user filters."""
-    if info_sources and canonicalize_info_sources is not None:
-        info_sources = canonicalize_info_sources(info_sources)
+    if info_sources and normalize_query_info_sources is not None:
+        info_sources = normalize_query_info_sources(info_sources)
     question = getattr(args, "question", None)
     policy_mode = getattr(args, "kg_policy", None)
     if policy_mode is None:
@@ -992,6 +1185,28 @@ def _broad_query_message():
         "Prefer --tt, -r, --info-source, or --kg-policy auto; pass --allow-broad-query to silence this guardrail."
     )
 
+RAW_WEB_CSV_COLUMNS = [
+    "path.0.id",
+    "path.0.name",
+    "path.0.type",
+    "path.1.relation",
+    "path.1.info_source",
+    "path.1.info_source_length",
+    "path.1.relation_confidence",
+    "path.1.condition",
+    "path.1.original_relation",
+    "path.2.id",
+    "path.2.name",
+    "path.2.type",
+    "query.stage",
+    "evidence.origin",
+    "evidence.url",
+    "evidence.pub_year",
+    "evidence.inferred_relation",
+    "evidence.polarity",
+]
+
+
 def _cli_main():
     """CLI entry point for brick qr command."""
     parser = argparse.ArgumentParser(
@@ -1054,7 +1269,90 @@ def _cli_main():
     parser.add_argument("-n", type=int, default=10, help="Number of results (default: 10)")
     parser.add_argument("-o", help="Output CSV file")
 
+    # Keyless external WebSearch / literature supplement switches
+    parser.add_argument(
+        "--web-supplement",
+        action="store_true",
+        help="Enable keyless external literature/web supplement when KG coverage is sparse (alias for --web-mode on-sparse)",
+    )
+    parser.add_argument(
+        "--no-web",
+        action="store_true",
+        help="Disable external web supplement even when BRICK_WEB_MODE is set",
+    )
+    parser.add_argument(
+        "--web-mode",
+        choices=WEB_MODE_CHOICES,
+        default=None,
+        help=(
+            f"External keyless supplement mode: off (KG only), on-sparse (auto-trigger when KG has < --web-min-kg-strong curated hits), "
+            f"or always (default: {DEFAULT_WEB_MODE}, off in --shortest unless explicitly set; env: BRICK_WEB_MODE)"
+        ),
+    )
+    parser.add_argument(
+        "--web-providers",
+        default=DEFAULT_WEB_PROVIDERS,
+        help="Comma-separated keyless providers (pubmed,clinicaltrials,europepmc,ddg,bing) or 'auto' (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-max-entities",
+        type=int,
+        default=DEFAULT_WEB_MAX_ENTITIES,
+        help="Max uncovered/sparse source entities to web-search in batch mode (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-max-results",
+        type=int,
+        default=DEFAULT_WEB_MAX_RESULTS,
+        help="Max external supplemental rows retained per searched entity (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-min-kg-strong",
+        type=int,
+        default=DEFAULT_WEB_MIN_KG_STRONG,
+        help="Minimum strong curated KG rows required per entity before skipping on-sparse web search (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-year-from",
+        type=int,
+        default=int(os.getenv("BRICK_WEB_YEAR_FROM")) if os.getenv("BRICK_WEB_YEAR_FROM", "").strip().isdigit() else None,
+        help="Optional publication year lower bound for literature supplement (e.g. 2023)",
+    )
+    parser.add_argument(
+        "--web-timeout",
+        type=float,
+        default=DEFAULT_WEB_TIMEOUT,
+        help="Per-request HTTP timeout in seconds for external web providers (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-proxy-mode",
+        choices=WEB_PROXY_CHOICES,
+        default=DEFAULT_WEB_PROXY_MODE,
+        help="Proxy mode for external web requests: auto (try env proxy/direct with fallback), env, or direct (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--web-sidecar",
+        default=None,
+        help="Optional path to save full JSON web evidence cards, URLs, and diagnostics",
+    )
+    parser.add_argument(
+        "--web-raw-csv",
+        default=None,
+        help="Optional CSV path to save unfiltered raw WebSearch rows (including retracted/reagent-inducible records) for audit",
+    )
+
     args = parser.parse_args()
+    if args.no_web:
+        effective_web_mode = "off"
+    elif args.web_supplement:
+        raw_mode = args.web_mode if args.web_mode is not None else "off"
+        effective_web_mode = normalize_web_mode(raw_mode, web_supplement=True) if normalize_web_mode else "on-sparse"
+    elif args.web_mode is not None:
+        effective_web_mode = normalize_web_mode(args.web_mode, web_supplement=False) if normalize_web_mode else "off"
+    elif args.shortest:
+        effective_web_mode = "off"
+    else:
+        effective_web_mode = normalize_web_mode(DEFAULT_WEB_MODE, web_supplement=False) if normalize_web_mode else "off"
     if args.hops < 1 or (args.hops > MAX_MULTI_HOP and not args.shortest):
         parser.error(f"--hops must be between 1 and {MAX_MULTI_HOP} (deeper hops require --shortest)")
     source_text = " ".join(args.source).strip() if args.source else None
@@ -1136,13 +1434,36 @@ def _cli_main():
                 command += ["--hops", str(resolved_hops)]
             if args.directed:
                 command.append("--directed")
+            if effective_web_mode == "off":
+                command.append("--no-web")
+            elif effective_web_mode != DEFAULT_WEB_MODE:
+                command += ["--web-mode", effective_web_mode]
+            if args.web_providers and args.web_providers != "auto":
+                command += ["--web-providers", args.web_providers]
+            if args.web_sidecar:
+                command += ["--web-sidecar", args.web_sidecar]
+            if args.web_raw_csv:
+                command += ["--web-raw-csv", args.web_raw_csv]
             command += ["-n", str(args.n)]
             if args.o:
                 command += ["-o", args.o]
+            resolved_provs = (
+                resolve_web_providers(
+                    args.web_providers,
+                    source_type=args.st,
+                    target_type=args.tt,
+                    relation=relations,
+                    task=args.task,
+                    question=args.question,
+                )
+                if (effective_web_mode != "off" and resolve_web_providers is not None)
+                else []
+            )
             plan = {
-                "source_entities_preview": source_entities[:10],
-                "target_entities_preview": (target_entities or [])[:10],
-                "target_entities_for_query_preview": (target_entities_for_query or [])[:10],
+                "source_entities_preview": fallback_plan.get("source_entities_preview", source_entities[:10]),
+                "source_entities_for_query_preview": fallback_plan.get("source_entities_for_query_preview", source_entities[:10]),
+                "target_entities_preview": fallback_plan.get("target_entities_preview", (target_entities or [])[:10]),
+                "target_entities_for_query_preview": fallback_plan.get("target_entities_for_query_preview", (target_entities_for_query or [])[:10]),
                 "target_query_mode": target_query_mode,
                 "source_entity_type": args.st,
                 "target_entity_type": args.tt,
@@ -1157,6 +1478,15 @@ def _cli_main():
                 "policy": policy or {},
                 "fallback_enabled": args.enable_fallback,
                 "fallback_stages": fallback_plan["stages"],
+                "web_supplement": {
+                    "web_mode": effective_web_mode,
+                    "providers": resolved_provs,
+                    "max_entities": args.web_max_entities,
+                    "max_results": args.web_max_results,
+                    "min_kg_strong": args.web_min_kg_strong,
+                    "year_from": args.web_year_from,
+                    "web_raw_csv": args.web_raw_csv,
+                },
             }
             if args.show_schema and load_kg_schema is not None:
                 schema = load_kg_schema(args.kg_schema)
@@ -1194,6 +1524,38 @@ def _cli_main():
                 limit_number=args.n,
             )
             print(f"Server-side shortest_path: {len(df)} row(s) total")
+            if effective_web_mode != "off" and supplement_kg_results is not None:
+                web_target_entities = (
+                    _dedupe_web_source_entities(target_entities, args.tt)
+                    if target_entities is not None
+                    else None
+                )
+                df, web_diag = supplement_kg_results(
+                    source_entities=_dedupe_web_source_entities(source_entities, args.st),
+                    kg_df=df,
+                    target_entities=web_target_entities,
+                    relation=relations,
+                    source_entity_type=args.st,
+                    target_entity_type=args.tt,
+                    question=args.question,
+                    task=args.task,
+                    web_mode=effective_web_mode,
+                    web_providers=args.web_providers,
+                    web_max_entities=args.web_max_entities,
+                    web_max_results=args.web_max_results,
+                    web_min_kg_strong=args.web_min_kg_strong,
+                    web_year_from=args.web_year_from,
+                    web_timeout=args.web_timeout,
+                    web_proxy_mode=args.web_proxy_mode,
+                    kg_cypher_fn=query_cypher,
+                    kg_relation_fn=_query_relation_single_batch,
+                )
+                if not df.empty and merge_case_equivalent_nodes is not None:
+                    raw_web_attr = df.attrs.get("raw_web_rows")
+                    df = merge_case_equivalent_nodes(df)
+                    if raw_web_attr is not None:
+                        df.attrs["raw_web_rows"] = raw_web_attr
+                fallback_diagnostics["web_supplement"] = web_diag
         else:
             df, fallback_diagnostics = query_relation_with_fallback(
                 source_entity_set=source_entities,
@@ -1209,8 +1571,53 @@ def _cli_main():
                 target_mode=args.target_mode,
                 enable_fallback=args.enable_fallback,
                 return_diagnostics=True,
+                question=args.question,
+                task=args.task,
+                web_mode=effective_web_mode,
+                web_providers=args.web_providers,
+                web_max_entities=args.web_max_entities,
+                web_max_results=args.web_max_results,
+                web_min_kg_strong=args.web_min_kg_strong,
+                web_year_from=args.web_year_from,
+                web_timeout=args.web_timeout,
+                web_proxy_mode=args.web_proxy_mode,
             )
-            print(f"Selected KG query stage: {fallback_diagnostics.get('selected_stage')}")
+            print(
+                f"Selected KG query stage: {fallback_diagnostics.get('selected_stage')} "
+                f"(KG: {fallback_diagnostics.get('kg_elapsed_seconds', 0):.2f}s, "
+                f"calls={fallback_diagnostics.get('kg_query_calls', 0)})"
+            )
+
+        web_diag = fallback_diagnostics.get("web_supplement") or {}
+        if web_diag.get("web_triggered"):
+            print(
+                f"Web supplement (mode={web_diag.get('web_mode')}, {web_diag.get('elapsed_seconds', 0):.2f}s): "
+                f"+{web_diag.get('web_rows_added', 0)} row(s) via {web_diag.get('providers', [])} "
+                f"for {web_diag.get('selected_entities', [])} "
+                f"(timings_ms={web_diag.get('provider_timings_ms', {})})"
+            )
+            if web_diag.get("errors"):
+                print(
+                    f"  Web provider warnings ({len(web_diag['errors'])}): "
+                    f"{web_diag['errors'][0].get('provider')} -> {web_diag['errors'][0].get('error')}"
+                )
+
+        if args.web_sidecar:
+            sidecar_dir = os.path.dirname(os.path.abspath(args.web_sidecar))
+            if sidecar_dir:
+                os.makedirs(sidecar_dir, exist_ok=True)
+            with open(args.web_sidecar, "w", encoding="utf-8") as sidecar_fh:
+                json.dump(web_diag, sidecar_fh, indent=2, ensure_ascii=False)
+            print(f"Saved web supplement sidecar to {args.web_sidecar}")
+
+        if args.web_raw_csv:
+            raw_rows = web_diag.get("raw_web_rows") or []
+            raw_df = pd.DataFrame(raw_rows) if raw_rows else pd.DataFrame(columns=RAW_WEB_CSV_COLUMNS)
+            raw_dir = os.path.dirname(os.path.abspath(args.web_raw_csv))
+            if raw_dir:
+                os.makedirs(raw_dir, exist_ok=True)
+            raw_df.to_csv(args.web_raw_csv, index=False)
+            print(f"Saved raw web audit CSV to {args.web_raw_csv}")
 
         if df.empty:
             print("No results found.")
@@ -1224,6 +1631,9 @@ def _cli_main():
         print(f"Found {len(df)} relations")
 
         if args.o:
+            out_dir = os.path.dirname(os.path.abspath(args.o))
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
             df.to_csv(args.o, index=False)
             print(f"Saved to {args.o}")
         else:

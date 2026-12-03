@@ -1,6 +1,11 @@
 import argparse
 import ast
+from collections.abc import Mapping
+import io
+from pathlib import Path
+import re
 import sys
+import tokenize
 
 import pandas as pd
 import networkx as nx
@@ -8,153 +13,350 @@ from scipy import sparse
 import scanpy as sc
 import numpy as np
 
+try:
+    import entity_align
+except ImportError:  # pragma: no cover - fallback when loaded via importlib or outside scripts/
+    try:
+        from . import entity_align
+    except ImportError:
+        _scripts_dir = str(Path(__file__).resolve().parent)
+        if _scripts_dir not in sys.path:
+            sys.path.insert(0, _scripts_dir)
+        import entity_align
+
 
 def _coerce_gene_list(value):
-    """Normalize a scalar or stringified list from CSV into gene names."""
-    if isinstance(value, list):
-        return [str(x) for x in value]
-    if isinstance(value, tuple) or isinstance(value, set):
-        return [str(x) for x in value]
-    if pd.isna(value):
-        return []
+    """Normalize a scalar or list-like cell from CSV into clean non-empty entity names."""
+    is_list, raw_items = _parse_group_cell_items(value)
+    if not is_list:
+        scalar = raw_items[0] if raw_items else None
+        token = entity_align._clean_scalar(scalar)
+        return [token] if token else []
+
+    cleaned = []
+    for item in raw_items:
+        token = entity_align._clean_scalar(item)
+        if token:
+            cleaned.append(token)
+    return cleaned
+
+
+def _coerce_slot_list(value):
+    """Normalize a scalar or list-like cell while preserving positional slots."""
+    is_list, raw_items = _parse_group_cell_items(value)
+    if not is_list:
+        scalar = raw_items[0] if raw_items else None
+        token = entity_align._clean_scalar(scalar)
+        return [token] if token else []
+    return [entity_align._clean_scalar(item) for item in raw_items]
+
+
+def _coerce_type_list(value):
+    """Normalize path.0.type while preserving positional slots (empty/None/NaN -> 'Gene')."""
+    is_list, raw_items = _parse_group_cell_items(value)
+    if not is_list:
+        scalar = raw_items[0] if raw_items else None
+        token = entity_align._clean_scalar(scalar)
+        return [token] if token else []
+    return [entity_align._clean_scalar(item) or "Gene" for item in raw_items]
+
+
+def _is_list_like_cell(value):
+    is_list, _ = _parse_group_cell_items(value)
+    return is_list
+
+
+_NONFINITE_LITERAL_NAMES = frozenset({"nan", "inf"})
+
+
+def _sanitize_nonfinite_literals(text):
+    tokens = list(tokenize.generate_tokens(io.StringIO(text).readline))
+    out_tokens = []
+    replaced = False
+    prev_sig = None
+    i = 0
+    n = len(tokens)
+    skip_trivia = {
+        tokenize.NL,
+        tokenize.NEWLINE,
+        tokenize.COMMENT,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.ENDMARKER,
+    }
+    while i < n:
+        tok = tokens[i]
+        if (
+            tok.type == tokenize.OP
+            and tok.string in {"+", "-"}
+            and (
+                prev_sig is None
+                or (prev_sig.type == tokenize.OP and prev_sig.string in {"[", "(", "{", ",", ":"})
+            )
+        ):
+            j = i + 1
+            while j < n and tokens[j].type in {tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT}:
+                j += 1
+            if (
+                j < n
+                and tokens[j].type == tokenize.NAME
+                and tokens[j].string.lower() in _NONFINITE_LITERAL_NAMES
+            ):
+                replaced = True
+                i += 1
+                continue
+        if tok.type == tokenize.NAME and tok.string.lower() in _NONFINITE_LITERAL_NAMES:
+            out_tokens.append((tokenize.NAME, "None"))
+            replaced = True
+            prev_sig = tok
+        else:
+            out_tokens.append((tok.type, tok.string))
+            if tok.type not in skip_trivia:
+                prev_sig = tok
+        i += 1
+    if not replaced:
+        return None
+    return tokenize.untokenize(out_tokens)
+
+
+def _parse_group_cell_items(value):
+    if isinstance(value, (list, tuple, set)):
+        return True, list(value)
+    if hasattr(value, "__iter__") and not isinstance(value, (str, bytes, bytearray, Mapping)):
+        if getattr(value, "ndim", 1) == 0 and hasattr(value, "item"):
+            return False, [value.item()]
+        return True, list(value)
     if isinstance(value, str):
         text = value.strip()
-        if text.startswith("[") and text.endswith("]"):
+        if (text.startswith("[") and text.endswith("]")) or (
+            text.startswith("(") and text.endswith(")")
+        ):
             try:
                 parsed = ast.literal_eval(text)
                 if isinstance(parsed, (list, tuple, set)):
-                    return [str(x) for x in parsed]
-            except (SyntaxError, ValueError):
-                pass
-        return [text]
-    return [str(value)]
+                    return True, list(parsed)
+            except Exception:
+                try:
+                    sanitized = _sanitize_nonfinite_literals(text)
+                    if sanitized is not None:
+                        parsed = ast.literal_eval(sanitized)
+                        if isinstance(parsed, (list, tuple, set)):
+                            return True, list(parsed)
+                except Exception:
+                    pass
+    return False, [value]
+
+
+def _extract_group_check_columns(row):
+    cols = list(row.index) if isinstance(row, pd.Series) else list(row.keys())
+    cond_cols = [
+        c for c in cols
+        if str(c) == "condition" or re.match(r"^path\.\d+\.condition$", str(c))
+    ]
+    pol_cols = [c for c in ("evidence.polarity", "evidence_polarity", "polarity") if c in cols]
+    check_cols = cond_cols + (["cautions"] if "cautions" in cols else []) + pol_cols
+
+    parsed_cols = []
+    has_list = False
+    max_len = 0
+    for col in check_cols:
+        is_list, items = _parse_group_cell_items(entity_align._row_lookup(row, col, None))
+        parsed_cols.append((col, is_list, items))
+        if is_list:
+            has_list = True
+            if len(items) > max_len:
+                max_len = len(items)
+    return parsed_cols, has_list, max_len
+
+
+def _slot_is_noise_or_negative(parsed_cols, idx):
+    edge_row = {}
+    for col, is_list, items in parsed_cols:
+        if is_list:
+            edge_row[col] = items[idx] if idx < len(items) else ""
+        elif items:
+            edge_row[col] = items[0]
+    return bool(
+        edge_row
+        and (
+            entity_align.is_noise_evidence_row(edge_row)
+            or entity_align.is_negative_polarity_row(edge_row)
+        )
+    )
+
+
+def _is_noise_or_negative_row(row, *, count_mode=False):
+    """Return True if a row should be excluded from embedding graph construction."""
+    if not count_mode:
+        return bool(
+            entity_align.is_noise_evidence_row(row)
+            or entity_align.is_negative_polarity_row(row)
+        )
+
+    neg_cnt = entity_align._row_lookup(row, "negative_evidence_count", 0)
+    try:
+        neg_cnt_val = float(neg_cnt) if neg_cnt is not None and not pd.isna(neg_cnt) else 0.0
+    except Exception:
+        neg_cnt_val = 0.0
+    if neg_cnt_val > 0 and not _coerce_gene_list(entity_align._row_lookup(row, "path.0.name", None)):
+        return True
+
+    parsed_cols, has_list, max_len = _extract_group_check_columns(row)
+
+    if not has_list:
+        return bool(
+            entity_align.is_noise_evidence_row(row)
+            or entity_align.is_negative_polarity_row(row)
+        )
+
+    if max_len == 0:
+        scalar_row = {
+            col: items[0]
+            for col, is_list, items in parsed_cols
+            if not is_list and items
+        }
+        return bool(
+            scalar_row
+            and (
+                entity_align.is_noise_evidence_row(scalar_row)
+                or entity_align.is_negative_polarity_row(scalar_row)
+            )
+        )
+
+    for idx in range(max_len):
+        if not _slot_is_noise_or_negative(parsed_cols, idx):
+            return False
+    return True
+
+
+def _filter_valid_positive_rows(df, *, count_mode=False):
+    if df is None:
+        return pd.DataFrame()
+    if df.empty:
+        return df.copy()
+    drop_mask = df.apply(lambda r: _is_noise_or_negative_row(r, count_mode=count_mode), axis=1).astype(bool)
+    return df.loc[~drop_mask].copy() if drop_mask.any() else df.copy()
+
+
+def _node_type_rank(node_type):
+    text = str(node_type or "")
+    if text.startswith("KG_") and text != "KG_Other":
+        return 2
+    if text == "Gene":
+        return 1
+    return 0
+
+
+def _add_typed_node(nxg, name, raw_type, *, default_type="Other"):
+    clean_type = entity_align._clean_scalar(raw_type) or default_type
+    node_type = "Gene" if clean_type == "Gene" else f"KG_{clean_type}"
+    if nxg.has_node(name):
+        existing_type = nxg.nodes[name].get("type", "")
+        if _node_type_rank(node_type) < _node_type_rank(existing_type):
+            node_type = existing_type
+    nxg.add_node(name, type=node_type)
+
 
 def query_df2nxg(df, directed=False, reverse_direct=False):
     """
     Converts a query result DataFrame (`df`) into a NetworkX graph (`nx.Graph` or `nx.DiGraph`).
 
-    This function transforms a DataFrame containing knowledge graph query results into
-    a network structure where nodes represent entities and edges represent relationships
-    between entities.
-
-    Args:
-        df (pd.DataFrame): A DataFrame containing query path results, typically retrieved
-                           from Neo4j or other knowledge graph databases.
-                           The DataFrame must include the following columns:
-                           - `path.0.name`: Name of the starting node in the path
-                           - `path.0.type`: Type of the starting node
-                           - `path.2.name`: Name of the ending node in the path
-                           - `path.2.type`: Type of the ending node
-        directed (bool, optional): Whether to create a directed graph. Defaults to `False` (undirected graph).
-        reverse_direct (bool, optional): If `directed=True`, this parameter determines whether to
-                                         reverse the edge direction (making the endpoint point to the start point).
-                                         Defaults to `False`.
-
-    Returns:
-        networkx.Graph or networkx.DiGraph: A NetworkX graph representing the query result.
+    Filters out noise ([RETRACTED]/[REAGENT_INDUCIBLE_SYSTEM]) and negative-polarity
+    rows, supports multi-hop paths (path.0/2/4/6), and handles missing/NaN types safely.
     """
-    if directed:
-        nxg = nx.DiGraph()
-    else:
-        nxg = nx.Graph()
+    nxg = nx.DiGraph() if directed else nx.Graph()
+    df = _filter_valid_positive_rows(df, count_mode=False)
+    if df.empty:
+        return nxg
 
-    for x, y in zip(df['path.0.name'], df['path.0.type']):
-        if y == 'Gene':
-            nxg.add_node(x, type=y)
-        else:
-            nxg.add_node(x, type="KG_" + y)
+    even_indices = [
+        idx for idx in entity_align._even_path_indices(df.columns)
+        if f"path.{idx}.name" in df.columns
+    ]
+    hop_pairs = [
+        (even_indices[i], even_indices[i + 1])
+        for i in range(len(even_indices) - 1)
+        if even_indices[i + 1] == even_indices[i] + 2
+    ]
+    if not hop_pairs and {"path.0.name", "path.2.name"}.issubset(df.columns):
+        hop_pairs = [(0, 2)]
 
-    for x, y in zip(df['path.2.name'], df['path.2.type']):
-        if y == 'Gene':
-            nxg.add_node(x, type=y)
-        else:
-            nxg.add_node(x, type="KG_" + y)
+    for _, row in df.iterrows():
+        for src_idx, dst_idx in hop_pairs:
+            src_name = entity_align._clean_scalar(row.get(f"path.{src_idx}.name"))
+            dst_name = entity_align._clean_scalar(row.get(f"path.{dst_idx}.name"))
+            if not src_name or not dst_name:
+                continue
 
-    for x, y in zip(df['path.0.name'], df['path.2.name']):
-        if reverse_direct:
-            nxg.add_edge(y, x)
-        else:
-            nxg.add_edge(x, y)
+            _add_typed_node(nxg, src_name, row.get(f"path.{src_idx}.type"), default_type="Other")
+            _add_typed_node(nxg, dst_name, row.get(f"path.{dst_idx}.type"), default_type="Other")
+
+            u, v = src_name, dst_name
+            rev_val = row.get(f"path.{src_idx + 1}.reversed")
+            if rev_val is not None and str(rev_val).strip().lower() in ("true", "1", "yes"):
+                u, v = v, u
+            if reverse_direct:
+                u, v = v, u
+            nxg.add_edge(u, v)
     return nxg
 
 
 def count_df2nxg(df, directed=False, reverse_direct=False):
     """
-    Converts a query result DataFrame (`df`) into a NetworkX graph (`nx.Graph` or `nx.DiGraph`).
+    Converts a count DataFrame (`df`) into a NetworkX graph (`nx.Graph` or `nx.DiGraph`).
 
-    This function processes associations between genes and entities in a knowledge graph,
-    constructing a network representation:
-    - `path.0.name` may contain multiple genes (in list format).
-    - `path.2.name` represents target entities in the knowledge graph (e.g., diseases, drugs).
-    - The resulting graph structure helps explore relationships between genes and
-      knowledge graph entities.
-
-    Args:
-        df (pd.DataFrame): A DataFrame containing query path results, typically retrieved
-                           from a knowledge graph database. The DataFrame must include:
-                           - `path.0.name`: A list of genes, where each cell contains multiple genes.
-                           - `path.2.name`: Entity names in the knowledge graph (e.g., diseases, drugs).
-                           - `path.2.type`: The type of knowledge graph entity (e.g., `'Disease'`, `'Drug'`).
-        directed (bool, optional): Whether to create a directed graph. Defaults to `False` (undirected graph).
-        reverse_direct (bool, optional): If `directed=True`, this parameter determines whether to
-                                         reverse the edge direction (making the endpoint point to the start point).
-                                         Defaults to `False`.
-
-    Returns:
-        networkx.Graph or networkx.DiGraph: A NetworkX graph representing the query result.
+    Filters out noise, negative-polarity, and empty gene-list rows before adding nodes/edges.
     """
-    if directed:
-        nxg = nx.DiGraph()
-    else:
-        nxg = nx.Graph()
+    nxg = nx.DiGraph() if directed else nx.Graph()
+    df = _filter_valid_positive_rows(df, count_mode=True)
+    if df.empty:
+        return nxg
 
-    df = df.copy()
-    df['path.0.name'] = df['path.0.name'].apply(_coerce_gene_list)
+    for _, row in df.iterrows():
+        raw_genes = _coerce_slot_list(row.get("path.0.name"))
+        target = entity_align._clean_scalar(row.get("path.2.name"))
+        if not any(raw_genes) or not target:
+            continue
 
-    tmp = set()
-    for x in df['path.0.name']:
-        for y in x:
-            tmp.add(y)
-    for x in tmp:
-        nxg.add_node(x, type='Gene')
-    for x, y in zip(df['path.2.name'], df['path.2.type']):
-        nxg.add_node(x, type="KG_"+y)
+        raw_src_types = _coerce_type_list(row.get("path.0.type"))
+        parsed_cols, has_list, _ = _extract_group_check_columns(row)
 
-    for x, y in zip(df['path.0.name'], df['path.2.name']):
-        for z in x:
-            if reverse_direct:
-                nxg.add_edge(y, z)
+        valid_entries = []
+        for idx, g in enumerate(raw_genes):
+            if not g:
+                continue
+            if has_list and _slot_is_noise_or_negative(parsed_cols, idx):
+                continue
+            if len(raw_src_types) == len(raw_genes):
+                g_type = raw_src_types[idx] or "Gene"
+            elif len(raw_src_types) == 1:
+                g_type = raw_src_types[0] or "Gene"
             else:
-                nxg.add_edge(z, y)
+                g_type = "Gene"
+            valid_entries.append((g, g_type))
+
+        if not valid_entries:
+            continue
+
+        _add_typed_node(nxg, target, row.get("path.2.type"), default_type="Other")
+        for g, g_type in valid_entries:
+            _add_typed_node(nxg, g, g_type, default_type="Gene")
+            if reverse_direct:
+                nxg.add_edge(target, g)
+            else:
+                nxg.add_edge(g, target)
     return nxg
 
 
 def df2nxg(df, directed=False, reverse_direct=False):
     """
     Converts a query result DataFrame (`df`) into a NetworkX graph (`nx.Graph` or `nx.DiGraph`).
-
-    This function determines whether the input DataFrame represents gene-entity associations
-    or general entity relationships and selects the appropriate conversion method:
-    - If `path.0.name` contains a list (indicating multiple genes per entry),
-      it calls `count_df2nxg()` to construct a gene-to-entity network.
-    - Otherwise, it calls `query_df2nxg()` to create a general knowledge graph.
-
-    Args:
-        df (pd.DataFrame): A DataFrame containing query path results from a knowledge graph database.
-                           It must contain the column `path.0.name`.
-        directed (bool, optional): Whether to create a directed graph. Defaults to `False` (undirected graph).
-        reverse_direct (bool, optional): If `directed=True`, this parameter determines whether to
-                                         reverse the edge direction (making the endpoint point to the start point).
-                                         Defaults to `False`.
-
-    Returns:
-        networkx.Graph or networkx.DiGraph: A NetworkX graph representing the query result.
     """
-    tmp = list(df['path.0.name'])[0]
-    if isinstance(tmp, list) or (isinstance(tmp, str) and tmp.strip().startswith("[") and tmp.strip().endswith("]")):
+    if df is None or df.empty:
+        return nx.DiGraph() if directed else nx.Graph()
+    if any(_is_list_like_cell(v) for v in df["path.0.name"]):
         return count_df2nxg(df, directed=directed, reverse_direct=reverse_direct)
-    else:
-        return query_df2nxg(df, directed=directed, reverse_direct=reverse_direct)
+    return query_df2nxg(df, directed=directed, reverse_direct=reverse_direct)
 
 
 def adata2nxg(adata, directed=False, reverse_direct=False, cell_neighbor=False):
@@ -246,10 +448,49 @@ def combine_graph(adata, df, directed=False, omics_reverse_direct=False, kg_reve
     return nx.compose(Omics_Graph, KG_Graph)
 
 
+def _cell_has_gene_type(value):
+    return any(token.casefold() == "gene" for token in _coerce_type_list(value))
+
+
+def _valid_count_row_genes(row):
+    raw_genes = _coerce_slot_list(entity_align._row_lookup(row, "path.0.name", None))
+    if not any(raw_genes):
+        return []
+    parsed_cols, has_list, _ = _extract_group_check_columns(row)
+    valid = []
+    for idx, g in enumerate(raw_genes):
+        if not g:
+            continue
+        if has_list and _slot_is_noise_or_negative(parsed_cols, idx):
+            continue
+        valid.append(g)
+    return valid
+
+
 def _prepare_integrated_graph(adata_sub_path, query_df_path, cell_neighbor=False):
     """Load inputs, retain query genes present in AnnData, and compose the graph."""
     adata = sc.read(adata_sub_path)
     df = pd.read_csv(query_df_path)
+    is_count_mode = (
+        "path.0.name" in df.columns
+        and any(_is_list_like_cell(v) for v in df["path.0.name"])
+    )
+    is_rank_or_count_df = is_count_mode or any(
+        col in df.columns
+        for col in (
+            "path.2.match_count",
+            "path.2.rank_voting",
+            "path.2.info_source_count",
+            "path.2.enrich_pvalue",
+        )
+    )
+    if (
+        "path.0.type" not in df.columns
+        and is_rank_or_count_df
+        and {"path.0.name", "path.2.name", "path.2.type"}.issubset(df.columns)
+    ):
+        df["path.0.type"] = "Gene"
+
     required_columns = {"path.0.name", "path.0.type", "path.2.name", "path.2.type"}
     missing_columns = sorted(required_columns - set(df.columns))
     if missing_columns:
@@ -259,22 +500,34 @@ def _prepare_integrated_graph(adata_sub_path, query_df_path, cell_neighbor=False
     if df.empty:
         raise ValueError("The query CSV contains no rows.")
 
+    df = _filter_valid_positive_rows(df, count_mode=is_count_mode)
+    if df.empty:
+        raise ValueError(
+            "No valid positive evidence rows remain after filtering noise "
+            "([RETRACTED]/[REAGENT_INDUCIBLE_SYSTEM]) and negative-polarity edges."
+        )
+
     # gene subset progress
     h5ad_gene_list = list(adata.var_names)
     h5ad_gene_set = set(h5ad_gene_list)
 
+    if is_count_mode:
+        row_source_genes = df.apply(_valid_count_row_genes, axis=1)
+    else:
+        row_source_genes = df["path.0.name"].apply(_coerce_gene_list)
+
     delete_row = set()
     if "path.0.type" in df:
         source_gene_missing = (
-            (df["path.0.type"] == "Gene")
-            & (~df["path.0.name"].apply(lambda value: any(g in h5ad_gene_set for g in _coerce_gene_list(value))))
+            df["path.0.type"].apply(_cell_has_gene_type)
+            & (~row_source_genes.apply(lambda genes: any(g in h5ad_gene_set for g in genes)))
         )
         for x in df.loc[source_gene_missing].index:
             delete_row.add(x)
 
     if "path.2.type" in df:
         target_gene_missing = (
-            (df["path.2.type"] == "Gene")
+            df["path.2.type"].apply(_cell_has_gene_type)
             & (~df["path.2.name"].apply(lambda value: any(g in h5ad_gene_set for g in _coerce_gene_list(value))))
         )
         for x in df.loc[target_gene_missing].index:
@@ -286,11 +539,11 @@ def _prepare_integrated_graph(adata_sub_path, query_df_path, cell_neighbor=False
 
     validate_gene_set = set()
 
-    for x in df_sub["path.0.name"]:
-        for y in _coerce_gene_list(x):
+    for genes in row_source_genes.loc[df_sub.index]:
+        for y in genes:
             validate_gene_set.add(y)
 
-    for x in df_sub.loc[df_sub["path.2.type"] == "Gene", "path.2.name"]:
+    for x in df_sub.loc[df_sub["path.2.type"].apply(_cell_has_gene_type), "path.2.name"]:
         for y in _coerce_gene_list(x):
             validate_gene_set.add(y)
 
@@ -300,6 +553,8 @@ def _prepare_integrated_graph(adata_sub_path, query_df_path, cell_neighbor=False
         raise ValueError("No query genes were found in the AnnData var_names.")
     adata_sub = adata[:, validate_gene_list].copy()
     nxg = combine_graph(adata_sub, df_sub, cell_neighbor=cell_neighbor)
+    if nxg.number_of_edges() == 0:
+        raise ValueError("No valid positive KG-omics edges remain after filtering.")
     return adata_sub, nxg
 
 

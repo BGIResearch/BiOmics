@@ -31,6 +31,7 @@
       "PHARMGKB",
       "ClinicalTrials",
       "ClinicalTrails",
+      "CLINICALTRAILS",
       "REPODB"
     ],
     "curated_genetic_association": [
@@ -119,6 +120,16 @@
       "StingDB_mm",
       "SIDER",
       "PubMed text-mined"
+    ],
+    "web_literature": [
+      "WebSearch:PubMed",
+      "WebSearch:EuropePMC",
+      "WebSearch:ClinicalTrials"
+    ],
+    "web_general": [
+      "WebSearch:DDG",
+      "WebSearch:Bing",
+      "WebSearch:Web"
     ]
   },
   "intents": [
@@ -219,7 +230,11 @@
         "IUPHAR",
         "PHARMGKB",
         "DrugCentral_hs",
-        "DrugCentral_mm"
+        "DrugCentral_mm",
+        "ClinicalTrials",
+        "ClinicalTrails",
+        "CLINICALTRAILS",
+        "REPODB"
       ],
       "fallback_info_sources": [
         "STITCH",

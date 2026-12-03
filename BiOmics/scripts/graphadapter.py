@@ -9,15 +9,32 @@ Consolidates brick preprocess.py graph functions into 4 unified APIs:
 
 import os
 import argparse
+from collections.abc import Mapping
+import json
+import math
+from pathlib import Path
+import re
 import sys
 import pickle
 import ast
 import xml.etree.ElementTree as ET
 
 import networkx as nx
+import numpy as np
 import pandas as pd
 from networkx.drawing.nx_pydot import to_pydot
 from scipy import sparse
+
+try:
+    import entity_align
+except ImportError:  # pragma: no cover - fallback when imported as package or outside scripts/
+    try:
+        from . import entity_align
+    except ImportError:
+        _scripts_dir = str(Path(__file__).resolve().parent)
+        if _scripts_dir not in sys.path:
+            sys.path.insert(0, _scripts_dir)
+        import entity_align
 
 
 # ─── Internal helpers ────────────────────────────────────────────────
@@ -36,6 +53,8 @@ def _coerce_list(value):
         return value
     if isinstance(value, tuple) or isinstance(value, set):
         return list(value)
+    if isinstance(value, np.ndarray):
+        return value.tolist() if value.ndim > 0 else _coerce_list(value.item())
     if pd.isna(value):
         return []
     if isinstance(value, str):
@@ -55,49 +74,331 @@ def _is_list_like_cell(value):
     """Return True for actual lists or CSV cells that look like list literals."""
     if isinstance(value, (list, tuple, set)):
         return True
-    return isinstance(value, str) and value.strip().startswith('[') and value.strip().endswith(']')
+    if isinstance(value, np.ndarray) and value.ndim > 0:
+        return True
+    if isinstance(value, str):
+        text = value.strip()
+        if text.startswith('[') and text.endswith(']'):
+            try:
+                parsed = ast.literal_eval(text)
+                return isinstance(parsed, (list, tuple, set))
+            except (SyntaxError, ValueError):
+                return False
+    return False
 
 
-def _query_df2nxg(df, directed=False, reverse_direct=False):
+def _graphml_scalar(value):
+    """Convert any attribute value into a GraphML-safe primitive scalar or None to omit."""
+    if value is None:
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        if math.isnan(fval) or math.isinf(fval):
+            return None
+        return fval
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return _graphml_scalar(value.item())
+        items = [x for x in value.tolist() if _graphml_scalar(x) is not None]
+        return str(items) if items else None
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+        return str(items) if items else None
+    if isinstance(value, Mapping):
+        return json.dumps(dict(value), sort_keys=True, ensure_ascii=False, default=str) if value else None
+    try:
+        na = pd.isna(value)
+        if isinstance(na, bool) and na:
+            return None
+    except Exception:
+        pass
+    text = str(value).strip()
+    if not text or text.casefold() in {"nan", "none", "null"}:
+        return None
+    return text
+
+
+def _is_noise_df_row(row, *, count_mode=False):
+    """Noise filter guarding scalar query rows and pre-aggregated count_df rows."""
+    if not count_mode:
+        return bool(entity_align.is_noise_evidence_row(row))
+
+    if isinstance(row, pd.Series):
+        cols = list(row.index)
+    elif isinstance(row, Mapping):
+        cols = list(row.keys())
+    else:
+        return bool(entity_align.is_noise_evidence_row(row))
+
+    cond_cols = [
+        c for c in cols
+        if str(c) == "condition" or re.match(r"^path\.\d+\.condition$", str(c))
+    ]
+    check_cols = cond_cols + (["cautions"] if "cautions" in cols else [])
+    if not check_cols:
+        return bool(entity_align.is_noise_evidence_row(row))
+
+    parsed_cols = []
+    has_list = False
+    max_len = 0
+    for col in check_cols:
+        raw_val = row.get(col) if isinstance(row, Mapping) else row[col]
+        is_list = _is_list_like_cell(raw_val)
+        items = _coerce_list(raw_val) if is_list else ([raw_val] if entity_align._clean_scalar(raw_val) else [])
+        parsed_cols.append((str(col), is_list, items))
+        if is_list:
+            has_list = True
+            if len(items) > max_len:
+                max_len = len(items)
+
+    if not has_list:
+        return bool(entity_align.is_noise_evidence_row(row))
+
+    if max_len == 0:
+        scalar_row = {
+            col: items[0]
+            for col, is_list, items in parsed_cols
+            if not is_list and items
+        }
+        return bool(scalar_row and entity_align.is_noise_evidence_row(scalar_row))
+
+    for idx in range(max_len):
+        edge_row = {}
+        for col, is_list, items in parsed_cols:
+            if is_list:
+                edge_row[col] = items[idx] if idx < len(items) else ""
+            elif items:
+                edge_row[col] = items[0]
+        if not entity_align.is_noise_evidence_row(edge_row):
+            return False
+    return True
+
+
+def _make_graph(directed=False, multi_graph=True):
+    """Create a NetworkX graph respecting directedness and multigraph-ness."""
+    if multi_graph:
+        return nx.MultiDiGraph() if directed else nx.MultiGraph()
+    return nx.DiGraph() if directed else nx.Graph()
+
+
+def _build_edge_title(attrs, is_negative=False):
+    """Construct a concise scalar tooltip string for interactive/DOT graphs."""
+    parts = []
+    if is_negative:
+        parts.append("Conflict / Negative Evidence")
+    rel = _graphml_scalar(attrs.get("inferred_relation") or attrs.get("relation"))
+    if rel:
+        parts.append(str(rel))
+    src = _graphml_scalar(attrs.get("info_source"))
+    if src:
+        parts.append(str(src))
+    cond = _graphml_scalar(attrs.get("condition"))
+    if cond and str(cond).casefold() != "undef":
+        cond_text = str(cond)
+        if len(cond_text) > 120:
+            cond_text = cond_text[:117] + "..."
+        parts.append(cond_text)
+    year = _graphml_scalar(attrs.get("evidence_pub_year"))
+    if year:
+        parts.append(str(year))
+    url = _graphml_scalar(attrs.get("evidence_url"))
+    if url:
+        parts.append(str(url))
+    return " | ".join(parts) if parts else ("Conflict / Negative Evidence" if is_negative else None)
+
+
+def _apply_negative_edge_styling(attrs):
+    """Tag negative-polarity edges with red dashed conflict attributes."""
+    attrs["polarity"] = "negative"
+    if not _graphml_scalar(attrs.get("evidence_polarity")):
+        attrs["evidence_polarity"] = "negative"
+    attrs["color"] = "red"
+    attrs["style"] = "dashed"
+    attrs["dashes"] = True
+    attrs["conflict"] = True
+    existing_title = _graphml_scalar(attrs.get("title"))
+    if not existing_title:
+        title = _build_edge_title(attrs, is_negative=True)
+        if title:
+            attrs["title"] = title
+    return attrs
+
+
+def _build_edge_attrs(row_or_mapping, edge_idx=1, directed=False, base_attrs=None):
+    """Extract GraphML-safe scalar edge metadata and negative conflict styling."""
+    attrs = {}
+    if base_attrs:
+        for k, v in base_attrs.items():
+            sv = _graphml_scalar(v)
+            if sv is not None:
+                attrs[k] = sv
+
+    candidates = {
+        "relation": [f"path.{edge_idx}.relation", f"path.{edge_idx}.name", "path.1.relation", "relation"],
+        "info_source": [f"path.{edge_idx}.info_source", "path.1.info_source", "info_source"],
+        "info_source_length": [f"path.{edge_idx}.info_source_length", "info_source_count", "info_source_length"],
+        "relation_confidence": [f"path.{edge_idx}.relation_confidence", "relation_confidence", "confidence"],
+        "original_relation": [f"path.{edge_idx}.original_relation", "original_relation", "evidence_text"],
+        "condition": [f"path.{edge_idx}.condition", "condition"],
+        "evidence_origin": ["evidence.origin", "evidence_origin"],
+        "evidence_polarity": ["evidence.polarity", "evidence_polarity", "polarity"],
+        "evidence_url": ["evidence.url", "evidence_url"],
+        "evidence_pub_year": ["evidence.pub_year", "evidence_pub_year"],
+        "inferred_relation": ["evidence.inferred_relation", "inferred_relation"],
+        "query_stage": ["query.stage", "query_stage"],
+        "edge_support_class": ["edge_support_class"],
+        "evidence_strength": ["evidence_strength"],
+        "source_quality": ["source_quality"],
+        "manual_review_required": ["manual_review_required"],
+        "review_required": ["review_required"],
+        "path_id": ["path_id"],
+        "edge_position": ["edge_position"],
+    }
+
+    for out_key, cols in candidates.items():
+        for col in cols:
+            raw_val = entity_align._row_lookup(row_or_mapping, col, None)
+            sv = _graphml_scalar(raw_val)
+            if sv is not None:
+                attrs[out_key] = sv
+                break
+
+    if directed and "arrows" not in attrs:
+        attrs["arrows"] = "to"
+
+    is_neg = (
+        entity_align.is_negative_polarity_row(row_or_mapping)
+        or entity_align.is_negative_polarity_row(attrs)
+    )
+    if is_neg:
+        _apply_negative_edge_styling(attrs)
+    elif "title" not in attrs:
+        title = _build_edge_title(attrs, is_negative=False)
+        if title:
+            attrs["title"] = title
+
+    clean_attrs = {}
+    for k, v in attrs.items():
+        sv = _graphml_scalar(v)
+        if sv is not None:
+            clean_attrs[str(k)] = sv
+    return clean_attrs
+
+
+def _add_kg_node(nxg, name, ntype=None, nid=None):
+    """Add or update a KG node with clean scalar name, type, and optional id."""
+    clean_type = entity_align._clean_scalar(ntype) or "Other"
+    resolved_type = "Gene" if clean_type == "Gene" else f"KG_{clean_type}"
+    clean_id = entity_align._clean_scalar(nid)
+    if name not in nxg:
+        node_kwargs = {"name": str(name), "type": resolved_type}
+        if clean_id:
+            node_kwargs["id"] = clean_id
+        nxg.add_node(name, **node_kwargs)
+    else:
+        existing = nxg.nodes[name]
+        existing.setdefault("name", str(name))
+        if clean_type != "Other" or not existing.get("type"):
+            existing["type"] = resolved_type
+        if clean_id and not existing.get("id"):
+            existing["id"] = clean_id
+
+
+def _query_df2nxg(df, directed=False, reverse_direct=False, multi_graph=True):
     """Convert query result DataFrame (entity-entity pairs) to NetworkX graph."""
-    nxg = nx.DiGraph() if directed else nx.Graph()
+    nxg = _make_graph(directed=directed, multi_graph=multi_graph)
+    if df is None or df.empty:
+        return nxg
 
-    for x, y in zip(df['path.0.name'], df['path.0.type']):
-        nxg.add_node(x, type=y if y == 'Gene' else "KG_" + y)
+    noise_mask = df.apply(lambda r: _is_noise_df_row(r, count_mode=False), axis=1).astype(bool)
+    if noise_mask.any():
+        df = df.loc[~noise_mask].copy()
+    if df.empty:
+        return nxg
 
-    for x, y in zip(df['path.2.name'], df['path.2.type']):
-        nxg.add_node(x, type=y if y == 'Gene' else "KG_" + y)
+    edge_indices = [
+        idx
+        for idx in _path_edge_indices(df)
+        if f"path.{idx - 1}.name" in df.columns and f"path.{idx + 1}.name" in df.columns
+    ]
+    if not edge_indices and {"path.0.name", "path.2.name"}.issubset(df.columns):
+        edge_indices = [1]
 
-    for x, y in zip(df['path.0.name'], df['path.2.name']):
-        if reverse_direct:
-            nxg.add_edge(y, x)
-        else:
-            nxg.add_edge(x, y)
+    for _, row in df.iterrows():
+        for edge_idx in edge_indices:
+            src_idx = edge_idx - 1
+            dst_idx = edge_idx + 1
+            src_name = entity_align._clean_scalar(row.get(f"path.{src_idx}.name"))
+            dst_name = entity_align._clean_scalar(row.get(f"path.{dst_idx}.name"))
+            if not src_name or not dst_name:
+                continue
+            src_type = row.get(f"path.{src_idx}.type")
+            dst_type = row.get(f"path.{dst_idx}.type")
+            src_id = row.get(f"path.{src_idx}.id")
+            dst_id = row.get(f"path.{dst_idx}.id")
+
+            _add_kg_node(nxg, src_name, ntype=src_type, nid=src_id)
+            _add_kg_node(nxg, dst_name, ntype=dst_type, nid=dst_id)
+
+            u, v = src_name, dst_name
+            rev_val = row.get(f"path.{edge_idx}.reversed")
+            if rev_val is not None and str(rev_val).strip().lower() in ("true", "1", "yes"):
+                u, v = v, u
+            if reverse_direct:
+                u, v = v, u
+
+            attrs = _build_edge_attrs(row, edge_idx=edge_idx, directed=directed)
+            nxg.add_edge(u, v, **attrs)
     return nxg
 
 
-def _count_df2nxg(df, directed=False, reverse_direct=False):
-    """Convert count DataFrame (gene-list ->entity) to NetworkX graph."""
-    nxg = nx.DiGraph() if directed else nx.Graph()
-    df = df.copy()
-    df['path.0.name'] = df['path.0.name'].apply(_coerce_list)
+def _count_df2nxg(df, directed=False, reverse_direct=False, multi_graph=True):
+    """Convert count DataFrame (gene-list -> entity) to NetworkX graph."""
+    nxg = _make_graph(directed=directed, multi_graph=multi_graph)
+    if df is None or df.empty:
+        return nxg
 
-    tmp = set()
-    for x in df['path.0.name']:
-        for y in x:
-            tmp.add(y)
-    for x in tmp:
-        nxg.add_node(x, type='Gene')
+    noise_mask = df.apply(lambda r: _is_noise_df_row(r, count_mode=True), axis=1).astype(bool)
+    if noise_mask.any():
+        df = df.loc[~noise_mask].copy()
+    if df.empty:
+        return nxg
 
-    for x, y in zip(df['path.2.name'], df['path.2.type']):
-        nxg.add_node(x, type="KG_" + y)
+    for _, row in df.iterrows():
+        genes = []
+        seen_genes = set()
+        for item in _coerce_list(row.get("path.0.name")):
+            g = entity_align._clean_scalar(item)
+            if g and g not in seen_genes:
+                seen_genes.add(g)
+                genes.append(g)
+        target_name = entity_align._clean_scalar(row.get("path.2.name"))
+        if not genes or not target_name:
+            continue
 
-    for x, y in zip(df['path.0.name'], df['path.2.name']):
-        for z in x:
-            if reverse_direct:
-                nxg.add_edge(y, z)
+        _add_kg_node(
+            nxg,
+            target_name,
+            ntype=row.get("path.2.type"),
+            nid=row.get("path.2.id"),
+        )
+        for g in genes:
+            if g not in nxg:
+                nxg.add_node(g, name=g, type="Gene")
             else:
-                nxg.add_edge(z, y)
+                nxg.nodes[g].setdefault("name", g)
+                nxg.nodes[g].setdefault("type", "Gene")
+
+        attrs = _build_edge_attrs(row, edge_idx=1, directed=directed)
+        for g in genes:
+            if reverse_direct:
+                nxg.add_edge(target_name, g, **attrs)
+            else:
+                nxg.add_edge(g, target_name, **attrs)
     return nxg
 
 
@@ -171,12 +472,104 @@ def read_graph(file_path, **kwargs):
         raise ValueError(f"Unsupported file format: {ext}. Use .svg, .pkl, .gpickle, or .graphml")
 
 
+def _sanitize_graph_for_graphml(graph):
+    """Return a copy of ``graph`` with only GraphML-safe primitive scalar attributes."""
+    clean = _make_graph(directed=graph.is_directed(), multi_graph=graph.is_multigraph())
+    clean.graph.update(
+        {
+            str(k): sv
+            for k, v in graph.graph.items()
+            for sv in [_graphml_scalar(v)]
+            if sv is not None
+        }
+    )
+    for n, data in graph.nodes(data=True):
+        clean_node_data = {}
+        for k, v in data.items():
+            sv = _graphml_scalar(v)
+            if sv is not None:
+                clean_node_data[str(k)] = sv
+        clean.add_node(n, **clean_node_data)
+
+    if graph.is_multigraph():
+        for u, v, k, data in graph.edges(keys=True, data=True):
+            clean_edge_data = {}
+            for ek, ev in data.items():
+                sv = _graphml_scalar(ev)
+                if sv is not None:
+                    clean_edge_data[str(ek)] = sv
+            clean.add_edge(u, v, key=k, **clean_edge_data)
+    else:
+        for u, v, data in graph.edges(data=True):
+            clean_edge_data = {}
+            for ek, ev in data.items():
+                sv = _graphml_scalar(ev)
+                if sv is not None:
+                    clean_edge_data[str(ek)] = sv
+            clean.add_edge(u, v, **clean_edge_data)
+    return clean
+
+
+def _quote_dot_value(val):
+    """Quote string values containing colons for pydot/Graphviz DOT safety."""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    text = str(val)
+    if ":" in text and not (len(text) >= 2 and text.startswith('"') and text.endswith('"')):
+        escaped = text.replace('"', '\\"')
+        return f'"{escaped}"'
+    return text
+
+
+def _prepare_graph_for_pydot(graph):
+    """Return a non-mutated copy of ``graph`` safe for ``to_pydot``."""
+    dot_graph = _make_graph(directed=graph.is_directed(), multi_graph=graph.is_multigraph())
+    node_map = {}
+    for n, data in graph.nodes(data=True):
+        dot_node = _quote_dot_value(n)
+        node_map[n] = dot_node
+        clean_attrs = {}
+        for k, v in data.items():
+            sv = _graphml_scalar(v)
+            if sv is None:
+                continue
+            key_str = str(k)
+            if key_str == "name":
+                # pydot.Node(name, **attrs) reserves 'name' as first positional arg
+                clean_attrs.setdefault("label", _quote_dot_value(sv))
+            else:
+                clean_attrs[key_str] = _quote_dot_value(sv)
+        dot_graph.add_node(dot_node, **clean_attrs)
+
+    edge_iter = (
+        graph.edges(keys=True, data=True)
+        if graph.is_multigraph()
+        else ((u, v, None, d) for u, v, d in graph.edges(data=True))
+    )
+    for u, v, k, data in edge_iter:
+        clean_attrs = {}
+        for ek, ev in data.items():
+            sv = _graphml_scalar(ev)
+            if sv is not None:
+                clean_attrs[str(ek)] = _quote_dot_value(sv)
+        if "color" in data:
+            clean_attrs["arrowhead"] = "normal" if data["color"] == "green" else "none"
+        du = node_map.get(u, _quote_dot_value(u))
+        dv = node_map.get(v, _quote_dot_value(v))
+        if graph.is_multigraph():
+            dot_graph.add_edge(du, dv, key=k, **clean_attrs)
+        else:
+            dot_graph.add_edge(du, dv, **clean_attrs)
+    return dot_graph
+
+
 def save_graph(graph, file_name):
     """
     Save a NetworkX graph to file.
 
     Supports .pkl, .svg, .pdf, .graphml formats.
-    Automatically handles edge styling for visual formats (svg/pdf).
+    Automatically handles edge styling for visual formats (svg/pdf) without
+    mutating the caller's graph.
 
     Args:
         graph: NetworkX graph object.
@@ -185,25 +578,20 @@ def save_graph(graph, file_name):
     Raises:
         ValueError: If file format is unsupported.
     """
-    file_format = file_name.split(".")[-1]
-
-    # Apply edge styling for visual formats
-    for u, v, data in graph.edges(data=True):
-        if "color" in data:
-            if data["color"] == "green":
-                data["arrowhead"] = "normal"
-            else:
-                data["arrowhead"] = "none"
+    file_format = os.path.splitext(file_name)[-1].lstrip(".").lower()
 
     if file_format == "pkl":
         with open(file_name, "wb") as f:
             pickle.dump(graph, f)
     elif file_format == "svg":
-        to_pydot(graph).write_svg(file_name)
+        dot_graph = _prepare_graph_for_pydot(graph)
+        to_pydot(dot_graph).write_svg(file_name)
     elif file_format == "pdf":
-        to_pydot(graph).write_pdf(file_name)
+        dot_graph = _prepare_graph_for_pydot(graph)
+        to_pydot(dot_graph).write_pdf(file_name)
     elif file_format == "graphml":
-        nx.write_graphml(graph, file_name)
+        clean_graph = _sanitize_graph_for_graphml(graph)
+        nx.write_graphml(clean_graph, file_name)
     else:
         raise ValueError(f"Unsupported format: {file_format}. Use 'pkl', 'svg', 'pdf', or 'graphml'.")
 
@@ -211,7 +599,7 @@ def save_graph(graph, file_name):
 
 
 def data2nxg(data, data_type='df', directed=False, reverse_direct=False,
-             cell_neighbor=False, **kwargs):
+             cell_neighbor=False, multi_graph=None, **kwargs):
     """
     Convert data to a NetworkX graph.
 
@@ -228,24 +616,50 @@ def data2nxg(data, data_type='df', directed=False, reverse_direct=False,
         reverse_direct: Whether to reverse edge direction (for 'df' and 'adata').
         cell_neighbor: Whether to add cell-cell adjacency edges
                        from adata.obsp['connectivities'] (for 'adata' only).
+        multi_graph: Whether to construct a MultiGraph/MultiDiGraph.
+                     Defaults to True for 'df' (preserving parallel positive/negative edges)
+                     and False for 'adata'.
         **kwargs: Reserved for future extensions.
 
     Returns:
-        networkx.Graph or networkx.DiGraph or networkx.MultiDiGraph:
+        networkx.Graph or networkx.DiGraph or networkx.MultiGraph or networkx.MultiDiGraph:
             The converted graph.
 
     Raises:
         ValueError: If data_type is unsupported.
     """
     if data_type == 'df':
-        tmp = list(data['path.0.name'])[0]
-        if _is_list_like_cell(tmp):
-            return _count_df2nxg(data, directed=directed, reverse_direct=reverse_direct)
-        else:
-            return _query_df2nxg(data, directed=directed, reverse_direct=reverse_direct)
+        resolved_multi = True if multi_graph is None else bool(multi_graph)
+        if data is None or data.empty:
+            return _make_graph(directed=directed, multi_graph=resolved_multi)
+        is_count_df = (
+            "path.0.name" in data.columns
+            and any(_is_list_like_cell(v) for v in data["path.0.name"])
+        )
+        noise_mask = data.apply(
+            lambda r: _is_noise_df_row(r, count_mode=is_count_df),
+            axis=1,
+        ).astype(bool)
+        filtered = data.loc[~noise_mask].copy() if noise_mask.any() else data
+        if filtered.empty:
+            return _make_graph(directed=directed, multi_graph=resolved_multi)
+        if is_count_df:
+            return _count_df2nxg(
+                filtered,
+                directed=directed,
+                reverse_direct=reverse_direct,
+                multi_graph=resolved_multi,
+            )
+        return _query_df2nxg(
+            filtered,
+            directed=directed,
+            reverse_direct=reverse_direct,
+            multi_graph=resolved_multi,
+        )
 
     elif data_type == 'adata':
-        nxg = nx.DiGraph() if directed else nx.Graph()
+        resolved_multi = False if multi_graph is None else bool(multi_graph)
+        nxg = _make_graph(directed=directed, multi_graph=resolved_multi)
 
         if sparse.issparse(data.X):
             expr = data.X.tocoo()
@@ -257,9 +671,9 @@ def data2nxg(data, data_type='df', directed=False, reverse_direct=False,
         genelist = data.var_names
 
         for x in genelist:
-            nxg.add_node(x, type='Gene')
+            nxg.add_node(x, name=str(x), type='Gene')
         for x in celllist:
-            nxg.add_node(x, type='Omics_Cell')
+            nxg.add_node(x, name=str(x), type='Omics_Cell')
 
         for x, y in zip(expr.row, expr.col):
             if reverse_direct:
@@ -320,7 +734,7 @@ def data2nxg(data, data_type='df', directed=False, reverse_direct=False,
 
 
 def combine_graph(adata, df, directed=False, omics_reverse_direct=False,
-                  kg_reverse_direct=False, cell_neighbor=False):
+                  kg_reverse_direct=False, cell_neighbor=False, multi_graph=True):
     """
     Construct an integrated network graph by combining single-cell omics
     data (adata) and a knowledge graph (df).
@@ -334,16 +748,25 @@ def combine_graph(adata, df, directed=False, omics_reverse_direct=False,
         kg_reverse_direct: Whether to reverse edge direction in the
                            knowledge graph network.
         cell_neighbor: Whether to include cell-cell adjacency information.
+        multi_graph: Whether to compose MultiGraph/MultiDiGraph graphs (default: True).
 
     Returns:
-        networkx.Graph or networkx.DiGraph: Combined graph merging
-            single-cell data and knowledge graph.
+        networkx.Graph or networkx.DiGraph or networkx.MultiGraph or networkx.MultiDiGraph:
+            Combined graph merging single-cell data and knowledge graph.
     """
     Omics_Graph = data2nxg(adata, data_type='adata', directed=directed,
                            reverse_direct=omics_reverse_direct,
-                           cell_neighbor=cell_neighbor)
+                           cell_neighbor=cell_neighbor,
+                           multi_graph=multi_graph)
     KG_Graph = data2nxg(df, data_type='df', directed=directed,
-                        reverse_direct=kg_reverse_direct)
+                        reverse_direct=kg_reverse_direct,
+                        multi_graph=multi_graph)
+    if Omics_Graph.is_multigraph() != KG_Graph.is_multigraph():
+        target_cls = nx.MultiDiGraph if directed else nx.MultiGraph
+        if not Omics_Graph.is_multigraph():
+            Omics_Graph = target_cls(Omics_Graph)
+        if not KG_Graph.is_multigraph():
+            KG_Graph = target_cls(KG_Graph)
     return nx.compose(Omics_Graph, KG_Graph)
 
 
@@ -354,8 +777,8 @@ def _filter_graph_paths(qg, node_type_filter=None, reverse_relations=None):
 
     Returns deduplicated tuples ``(source_name, relation, target_name, metadata)``.
     Metadata keeps edge provenance fields such as info_source, original_relation,
-    condition, and relation_confidence so downstream graph analysis does not
-    silently drop evidence strength/review context.
+    condition, relation_confidence, evidence_*, and negative-conflict styling so
+    downstream graph analysis does not silently drop evidence strength/review context.
     """
     reverse_relations = set(reverse_relations or [])
 
@@ -373,24 +796,36 @@ def _filter_graph_paths(qg, node_type_filter=None, reverse_relations=None):
             if 'name' in qg.nodes[n]
         }
 
+    kept_keys = {
+        'info_source', 'info_source_count', 'info_source_length', 'relation_confidence',
+        'confidence', 'original_relation', 'condition', 'evidence_text', 'edge_support_class',
+        'evidence_strength', 'source_quality', 'manual_review_required', 'review_required',
+        'path_id', 'edge_position', 'evidence_origin', 'evidence_polarity', 'evidence_url',
+        'evidence_pub_year', 'inferred_relation', 'query_stage', 'polarity', 'color',
+        'style', 'dashes', 'conflict', 'title',
+    }
+
     paths = []
     seen = set()
     for source_id, target_id, edge_data in qg.edges(data=True):
         if source_id not in id_to_name or target_id not in id_to_name:
             continue
+        if entity_align.is_noise_evidence_row(edge_data):
+            continue
 
         source_name = id_to_name[source_id]
         target_name = id_to_name[target_id]
         relation = edge_data.get('relation', 'unknown')
-        metadata = {
-            key: value
-            for key, value in edge_data.items()
-            if key in {
-                'info_source', 'info_source_count', 'info_source_length', 'relation_confidence',
-                'confidence', 'original_relation', 'condition', 'evidence_text', 'edge_support_class',
-                'evidence_strength', 'source_quality', 'manual_review_required', 'path_id', 'edge_position',
-            }
-        }
+        metadata = {}
+        for key, value in edge_data.items():
+            if key in kept_keys:
+                sv = _graphml_scalar(value)
+                if sv is not None:
+                    metadata[key] = sv
+        if entity_align.is_negative_polarity_row(edge_data):
+            metadata['relation'] = relation
+            _apply_negative_edge_styling(metadata)
+            metadata.pop('relation', None)
 
         if relation in reverse_relations:
             item = (target_name, relation, source_name, metadata)
@@ -406,41 +841,13 @@ def _filter_graph_paths(qg, node_type_filter=None, reverse_relations=None):
 
 def _path_edge_indices(df):
     return sorted(
-        {int(match.group(1)) for col in df.columns for match in [__import__('re').match(r"^path\.(\d+)\.relation$", col)] if match}
+        {int(match.group(1)) for col in df.columns for match in [re.match(r"^path\.(\d+)\.relation$", str(col))] if match}
     )
 
 
 def _edge_attrs_from_row(row, edge_idx=None):
     """Preserve provenance metadata on graph edges."""
-    if edge_idx is None:
-        candidates = {
-            'info_source': ['path.1.info_source', 'info_source'],
-            'info_source_length': ['path.1.info_source_length', 'info_source_count', 'info_source_length'],
-            'relation_confidence': ['path.1.relation_confidence', 'confidence', 'relation_confidence'],
-            'original_relation': ['path.1.original_relation', 'original_relation', 'evidence_text'],
-            'condition': ['path.1.condition', 'condition'],
-            'edge_support_class': ['edge_support_class'],
-            'evidence_strength': ['evidence_strength'],
-            'review_required': ['review_required'],
-        }
-    else:
-        candidates = {
-            'info_source': [f'path.{edge_idx}.info_source', 'info_source'],
-            'info_source_length': [f'path.{edge_idx}.info_source_length', 'info_source_count', 'info_source_length'],
-            'relation_confidence': [f'path.{edge_idx}.relation_confidence', 'confidence', 'relation_confidence'],
-            'original_relation': [f'path.{edge_idx}.original_relation', 'original_relation', 'evidence_text'],
-            'condition': [f'path.{edge_idx}.condition', 'condition'],
-            'edge_support_class': ['edge_support_class'],
-            'evidence_strength': ['evidence_strength'],
-            'review_required': ['review_required'],
-        }
-    attrs = {}
-    for out_key, cols in candidates.items():
-        for col in cols:
-            if col in row.index and pd.notna(row.get(col)):
-                attrs[out_key] = row.get(col)
-                break
-    return attrs
+    return _build_edge_attrs(row, edge_idx=1 if edge_idx is None else edge_idx, directed=False)
 
 
 def _df_to_paths(df, relation_col=None):
@@ -448,8 +855,12 @@ def _df_to_paths(df, relation_col=None):
 
     One-hop and multi-hop brick qr outputs are converted into edge tuples
     ``(source_name, relation, target_name, metadata)``.  Metadata includes
-    original_relation/info_source/condition/confidence whenever present.
+    original_relation/info_source/condition/confidence/evidence.* whenever present,
+    and excludes noise rows ([RETRACTED]/[REAGENT_INDUCIBLE_SYSTEM]).
     """
+    if df is None or df.empty:
+        return []
+
     if relation_col is None:
         for candidate in ('path.1.relation', 'path.1.name', 'path.1'):
             if candidate in df.columns:
@@ -458,7 +869,6 @@ def _df_to_paths(df, relation_col=None):
 
     edge_indices = []
     for col in df.columns:
-        import re
         match = re.match(r'^path\.(\d+)\.(?:relation|name)$', str(col))
         if match:
             idx = int(match.group(1))
@@ -479,37 +889,24 @@ def _df_to_paths(df, relation_col=None):
     paths = []
     seen = set()
     for _, row in df.iterrows():
+        if entity_align.is_noise_evidence_row(row):
+            continue
         for edge_idx in edge_indices:
             source_col = f'path.{edge_idx - 1}.name'
             target_col = f'path.{edge_idx + 1}.name'
             rel_col = f'path.{edge_idx}.relation' if f'path.{edge_idx}.relation' in df.columns else relation_col
             if source_col not in df.columns or target_col not in df.columns:
                 continue
-            source = row.get(source_col)
-            target = row.get(target_col)
-            relation = row.get(rel_col, 'unknown') if rel_col else 'unknown'
-            if pd.isna(source) or pd.isna(target) or pd.isna(relation):
+            source = entity_align._clean_scalar(row.get(source_col))
+            target = entity_align._clean_scalar(row.get(target_col))
+            relation = entity_align._clean_scalar(row.get(rel_col, 'unknown')) if rel_col else 'unknown'
+            if not source or not target:
                 continue
-            if not str(source).strip() or not str(target).strip() or not str(relation).strip():
-                continue
-            metadata = {}
-            for out_key, candidates in {
-                'info_source': [f'path.{edge_idx}.info_source', 'info_source'],
-                'info_source_count': [f'path.{edge_idx}.info_source_length', 'info_source_count', 'info_source_length'],
-                'relation_confidence': [f'path.{edge_idx}.relation_confidence', 'relation_confidence', 'confidence'],
-                'condition': [f'path.{edge_idx}.condition', 'condition'],
-                'original_relation': [f'path.{edge_idx}.original_relation', 'original_relation', 'evidence_text'],
-                'evidence_strength': ['evidence_strength'],
-                'edge_support_class': ['edge_support_class'],
-                'source_quality': ['source_quality'],
-                'manual_review_required': ['manual_review_required'],
-                'path_id': ['path_id'],
-                'edge_position': ['edge_position'],
-            }.items():
-                for col in candidates:
-                    if col in df.columns and pd.notna(row.get(col)):
-                        metadata[out_key] = row.get(col)
-                        break
+            if not relation:
+                relation = 'unknown'
+            metadata = _build_edge_attrs(row, edge_idx=edge_idx, directed=False)
+            if 'info_source_length' in metadata and 'info_source_count' not in metadata:
+                metadata['info_source_count'] = metadata['info_source_length']
             # Restore the true KG edge direction when the query API provides
             # it (path.N.reversed): path column order is traversal order and
             # may oppose the actual relationship direction (e.g. is_a points
@@ -689,13 +1086,38 @@ def complete_result(original_graph, query_results=None,
         else:
             s, relation, t = item[:3]
             evidence_attrs = {}
+        if entity_align.is_noise_evidence_row(evidence_attrs):
+            continue
         if s not in G:
-            G.add_node(s, **node_attrs)
+            s_attrs = {
+                str(k): sv
+                for k, v in node_attrs.items()
+                for sv in [_graphml_scalar(v)]
+                if sv is not None
+            }
+            s_attrs.setdefault('name', str(s))
+            G.add_node(s, **s_attrs)
         if t not in G:
-            G.add_node(t, **node_attrs)
-        attrs = dict(edge_attrs)
-        attrs.update({k: v for k, v in evidence_attrs.items() if v is not None})
-        attrs.setdefault('relation', relation)
+            t_attrs = {
+                str(k): sv
+                for k, v in node_attrs.items()
+                for sv in [_graphml_scalar(v)]
+                if sv is not None
+            }
+            t_attrs.setdefault('name', str(t))
+            G.add_node(t, **t_attrs)
+        attrs = {}
+        for k, v in edge_attrs.items():
+            sv = _graphml_scalar(v)
+            if sv is not None:
+                attrs[str(k)] = sv
+        for k, v in evidence_attrs.items():
+            sv = _graphml_scalar(v)
+            if sv is not None:
+                attrs[str(k)] = sv
+        attrs.setdefault('relation', str(relation))
+        if entity_align.is_negative_polarity_row(attrs):
+            _apply_negative_edge_styling(attrs)
         G.add_edge(s, t, **attrs)
 
     # Highlight disconnected original edges

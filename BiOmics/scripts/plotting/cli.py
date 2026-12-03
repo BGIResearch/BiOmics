@@ -43,15 +43,61 @@ def _load_graph(path):
 
 
 def _ensure_node_names(nxg):
-    """Populate missing display names with node IDs."""
+    """Populate missing or empty display names across ALL nodes with node IDs."""
     if nxg.number_of_nodes() == 0:
         return
 
-    first_node = list(nxg.nodes())[0]
-    if "name" not in nxg.nodes[first_node]:
-        print("Warning: Nodes missing 'name' attribute, using node ID as label")
-        for node in nxg.nodes():
+    missing_count = 0
+    for node in nxg.nodes():
+        raw_name = nxg.nodes[node].get("name")
+        if raw_name is None or (isinstance(raw_name, float) and pd.isna(raw_name)) or not str(raw_name).strip():
             nxg.nodes[node]["name"] = str(node)
+            missing_count += 1
+    if missing_count:
+        print(f"Warning: {missing_count} node(s) missing 'name' attribute, using node ID as label")
+
+
+def _coerce_bool_like(val):
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    return val
+
+
+def _normalize_edge_styles(nxg):
+    """Normalize loaded GraphML/GML edge attributes for negative/conflict styling."""
+    if nxg.is_multigraph():
+        edge_iter = (d for _u, _v, _k, d in nxg.edges(keys=True, data=True))
+    else:
+        edge_iter = (d for _u, _v, d in nxg.edges(data=True))
+
+    for edata in edge_iter:
+        for bkey in ("dashes", "conflict"):
+            if bkey in edata:
+                edata[bkey] = _coerce_bool_like(edata[bkey])
+
+        is_neg = False
+        for pkey in ("polarity", "evidence_polarity", "evidence.polarity"):
+            if str(edata.get(pkey, "") or "").strip().lower() == "negative":
+                is_neg = True
+                break
+        if str(edata.get("style", "") or "").strip().lower() in ("dashed", "--"):
+            is_neg = True
+        if edata.get("conflict") is True or edata.get("dashes") is True:
+            is_neg = True
+
+        if is_neg:
+            edata["color"] = "red"
+            edata["style"] = "dashed"
+            edata["dashes"] = True
+            edata["conflict"] = True
+        elif edata.get("dashes") is False:
+            edata["dashes"] = False
 
 
 def main():
@@ -138,6 +184,7 @@ def cmd_interact(args):
 
     nxg = _load_graph(args.input)
     _ensure_node_names(nxg)
+    _normalize_edge_styles(nxg)
 
     print(
         f"Loaded graph with {nxg.number_of_nodes()} nodes and "
@@ -159,6 +206,7 @@ def cmd_static(args):
 
     nxg = _load_graph(args.input)
     _ensure_node_names(nxg)
+    _normalize_edge_styles(nxg)
 
     print(
         f"Loaded graph with {nxg.number_of_nodes()} nodes and "

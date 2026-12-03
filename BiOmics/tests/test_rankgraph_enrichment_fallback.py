@@ -427,5 +427,897 @@ class RelationBackgroundTests(unittest.TestCase):
                 )
 
 
+class RankNoiseNegativeAndAlignmentTests(unittest.TestCase):
+    def test_rank_filters_noise_rows_retracted_and_reagent(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "2024",
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "[RETRACTED] withdrawn trial",
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                    "evidence.origin": "web_literature",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "EGFR",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:EuropePMC']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.85,
+                    "path.1.condition": "2023",
+                    "cautions": "['REAGENT_INDUCIBLE_SYSTEM']",
+                    "path.2.id": "D2",
+                    "path.2.name": "Noise Only Target",
+                    "path.2.type": "Disease",
+                    "evidence.origin": "web_literature",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame)
+        self.assertEqual(list(ranked["path.2.id"]), ["D1"])
+        self.assertEqual(int(ranked.iloc[0]["path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["path.2.info_source_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["negative_evidence_count"]), 0)
+
+    def test_rank_excludes_negative_polarity_from_positive_metrics_and_counts_risk(self):
+        frame = pd.DataFrame(
+            [
+                # Positive target T_MIX (1 positive row, 2 negative rows)
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "pharmaco_effect_on",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 2,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "undef",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "positive",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 5,
+                    "path.1.relation_confidence": 0.95,
+                    "path.1.condition": "[polarity=negative] no survival benefit",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "negative",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "BRCA1",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:ClinicalTrials']",
+                    "path.1.info_source_length": 3,
+                    "path.1.relation_confidence": 0.95,
+                    "path.1.condition": "[FAILED_ENDPOINT]",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "negative",
+                },
+                # Negative-only target D_NEG (0 positive rows, 1 negative row)
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 4,
+                    "path.1.relation_confidence": 0.99,
+                    "path.1.condition": "[ANTAGONISTIC]",
+                    "path.2.id": "D_NEG",
+                    "path.2.name": "Negative Only Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "negative",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame)
+        self.assertEqual(list(ranked["path.2.id"]), ["D_MIX", "D_NEG"])
+
+        pos_only_ranked = rankgraph.rank(frame.iloc[[0]].copy())
+        mix_row = ranked.iloc[0]
+        self.assertEqual(int(mix_row["path.2.match_count"]), 1)
+        self.assertEqual(int(mix_row["path.2.info_source_count"]), 2)
+        self.assertAlmostEqual(
+            float(mix_row["path.2.evidence_quality_count"]),
+            float(pos_only_ranked.iloc[0]["path.2.evidence_quality_count"]),
+            places=6,
+        )
+        self.assertEqual(int(mix_row["negative_evidence_count"]), 2)
+
+        neg_row = ranked.iloc[1]
+        self.assertEqual(int(neg_row["path.2.match_count"]), 0)
+        self.assertEqual(int(neg_row["path.2.info_source_count"]), 0)
+        self.assertEqual(float(neg_row["path.2.match_probability"]), 0.0)
+        self.assertEqual(float(neg_row["path.2.info_source_probability"]), 0.0)
+        self.assertEqual(float(neg_row["path.2.evidence_quality_count"]), 0.0)
+        self.assertEqual(int(neg_row["negative_evidence_count"]), 1)
+
+    def test_rank_handles_all_negative_all_noise_and_empty_inputs(self):
+        all_neg = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 2,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "[polarity=negative]",
+                    "path.2.id": "D_NEG",
+                    "path.2.name": "Negative Disease",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "negative",
+                }
+            ]
+        )
+        res_neg = rankgraph.rank(all_neg)
+        self.assertEqual(len(res_neg), 1)
+        self.assertEqual(int(res_neg.iloc[0]["path.2.match_count"]), 0)
+        self.assertEqual(int(res_neg.iloc[0]["path.2.info_source_count"]), 0)
+        self.assertEqual(float(res_neg.iloc[0]["path.2.match_probability"]), 0.0)
+        self.assertEqual(float(res_neg.iloc[0]["path.2.info_source_probability"]), 0.0)
+        self.assertEqual(float(res_neg.iloc[0]["path.2.evidence_quality_count"]), 0.0)
+        self.assertEqual(int(res_neg.iloc[0]["negative_evidence_count"]), 1)
+
+        all_noise = all_neg.copy()
+        all_noise["path.1.condition"] = "[RETRACTED]"
+        all_noise["evidence.polarity"] = "positive"
+        res_noise = rankgraph.rank(all_noise)
+        self.assertTrue(res_noise.empty)
+        self.assertIn("negative_evidence_count", res_noise.columns)
+        self.assertIn("path.2.rank_voting", res_noise.columns)
+
+        res_empty = rankgraph.rank(pd.DataFrame())
+        self.assertTrue(res_empty.empty)
+        self.assertIn("negative_evidence_count", res_empty.columns)
+
+    def test_rank_merges_case_equivalent_non_gene_targets_and_preserves_gene_and_homonyms(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "STAT3",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.9,
+                    "path.2.id": "CHEMBL1448",
+                    "path.2.name": "Niclosamide",
+                    "path.2.type": "Chemical",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "WNT1",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.8,
+                    "path.2.id": "WEB_ENTITY:Chemical:niclosamide",
+                    "path.2.name": "niclosamide",
+                    "path.2.type": "Chemical",
+                },
+            ]
+        )
+        merged_rank = rankgraph.rank(frame, metrics=["match_count"])
+        self.assertEqual(len(merged_rank), 1)
+        self.assertEqual(merged_rank.iloc[0]["path.2.id"], "CHEMBL1448")
+        self.assertEqual(int(merged_rank.iloc[0]["path.2.match_count"]), 2)
+
+        gene_frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "D1",
+                    "path.0.name": "glioblastoma",
+                    "path.0.type": "Disease",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "GENE:HUMAN:TP53",
+                    "path.2.name": "TP53",
+                    "path.2.type": "Gene",
+                },
+                {
+                    "path.0.id": "D1",
+                    "path.0.name": "glioblastoma",
+                    "path.0.type": "Disease",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['MGI']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "GENE:MOUSE:Tp53",
+                    "path.2.name": "Tp53",
+                    "path.2.type": "Gene",
+                },
+            ]
+        )
+        gene_rank = rankgraph.rank(gene_frame, metrics=["match_count"])
+        self.assertEqual(set(gene_rank["path.2.name"]), {"TP53", "Tp53"})
+        self.assertEqual(len(gene_rank), 2)
+
+        homonym_frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "GENE1",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "CHEM:1",
+                    "path.2.name": "Shared label",
+                    "path.2.type": "Chemical",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "GENE2",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['CHEBI']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "CHEM:2",
+                    "path.2.name": "Shared label",
+                    "path.2.type": "Chemical",
+                },
+            ]
+        )
+        homonym_rank = rankgraph.rank(homonym_frame, metrics=["match_count"])
+        self.assertEqual(set(homonym_rank["path.2.id"]), {"CHEM:1", "CHEM:2"})
+        self.assertEqual(len(homonym_rank), 2)
+
+    def test_rank_multihop_target_index_with_noise_and_negative(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "GeneA",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['BioGRID']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2024",
+                    "path.2.id": "P1",
+                    "path.2.name": "ProteinB",
+                    "path.2.type": "Protein",
+                    "path.3.relation": "participate_in",
+                    "path.3.condition": "2024",
+                    "path.4.id": "PW1",
+                    "path.4.name": "PathwayPositive",
+                    "path.4.type": "Pathway",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "GeneB",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2024",
+                    "path.2.id": "P2",
+                    "path.2.name": "ProteinC",
+                    "path.2.type": "Protein",
+                    "path.3.relation": "participate_in",
+                    "path.3.condition": "[polarity=negative]",
+                    "path.4.id": "PW1",
+                    "path.4.name": "PathwayPositive",
+                    "path.4.type": "Pathway",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "GeneC",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2024",
+                    "path.2.id": "P3",
+                    "path.2.name": "ProteinD",
+                    "path.2.type": "Protein",
+                    "path.3.relation": "participate_in",
+                    "path.3.condition": "[RETRACTED]",
+                    "path.4.id": "PW2",
+                    "path.4.name": "PathwayRetracted",
+                    "path.4.type": "Pathway",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame, target_index="auto")
+        self.assertEqual(list(ranked["path.2.id"]), ["PW1"])
+        self.assertEqual(int(ranked.iloc[0]["path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["negative_evidence_count"]), 1)
+
+    def test_enrich_excludes_web_bridge_and_noise_rows(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "S1",
+                    "path.0.name": "SOURCE1",
+                    "path.0.type": "SourceType",
+                    "path.1.relation": "related_to",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.condition": "2024",
+                    "path.2.id": "T1",
+                    "path.2.name": "Target One",
+                    "path.2.type": "TargetType",
+                    "query.stage": "kg",
+                },
+                {
+                    "path.0.id": "S2",
+                    "path.0.name": "SOURCE2",
+                    "path.0.type": "SourceType",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.condition": "2025",
+                    "path.2.id": "WEB_ENTITY:TargetType:bridge_target",
+                    "path.2.name": "Bridge Target",
+                    "path.2.type": "TargetType",
+                    "query.stage": "web_bridge",
+                },
+                {
+                    "path.0.id": "S3",
+                    "path.0.name": "SOURCE3",
+                    "path.0.type": "SourceType",
+                    "path.1.relation": "related_to",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.condition": "[RETRACTED]",
+                    "path.2.id": "T_NOISE",
+                    "path.2.name": "Retracted KG Target",
+                    "path.2.type": "TargetType",
+                    "query.stage": "kg",
+                },
+            ]
+        )
+
+        enriched = rankgraph.enrich(frame, background_method="query_subset_degraded")
+        self.assertEqual(list(enriched["path.2.id"]), ["T1"])
+
+        only_web_bridge = frame.iloc[[1]].copy()
+        with self.assertRaisesRegex(ValueError, "external web_supplement rows"):
+            rankgraph.enrich(only_web_bridge, background_method="query_subset_degraded")
+
+    def test_rank_with_preaggregated_target_group_df_and_mixed_noise_negative(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "2024",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "positive",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 3,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "[RETRACTED]",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "positive",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "MYC",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 2,
+                    "path.1.relation_confidence": 0.9,
+                    "path.1.condition": "[polarity=negative]",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                    "evidence.polarity": "negative",
+                },
+            ]
+        )
+        # Pre-aggregated table built BEFORE filtering (contains mixed lists)
+        pre_grouped = rankgraph._query_df2count_df(frame)
+        ranked = rankgraph.rank(frame, target_group_df=pre_grouped)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(int(ranked.iloc[0]["path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["path.2.info_source_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["negative_evidence_count"]), 1)
+
+    def test_rank_preserves_homonyms_when_case_variant_exists(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "GENE1",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "CHEM:1",
+                    "path.2.name": "Shared label",
+                    "path.2.type": "Chemical",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "GENE2",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['CHEBI']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "CHEM:2",
+                    "path.2.name": "Shared label",
+                    "path.2.type": "Chemical",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "GENE3",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "CHEM:2",
+                    "path.2.name": "shared label",
+                    "path.2.type": "Chemical",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame, metrics=["match_count"]).set_index("path.2.id")
+        self.assertEqual(set(ranked.index), {"CHEM:1", "CHEM:2"})
+        self.assertEqual(int(ranked.loc["CHEM:1", "path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.loc["CHEM:2", "path.2.match_count"]), 2)
+
+    def test_rank_mixed_one_hop_and_two_hop_with_target_index_auto(self):
+        import numpy as np
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "GeneA",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['BioGRID']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2024",
+                    "path.2.id": "P1",
+                    "path.2.name": "ProteinB",
+                    "path.2.type": "Protein",
+                    "path.3.relation": "participate_in",
+                    "path.3.condition": "2024",
+                    "path.4.id": "PW1",
+                    "path.4.name": "HIF1A pathway",
+                    "path.4.type": "Pathway",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "GeneB",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2025",
+                    "path.2.id": "PW2",
+                    "path.2.name": "VEGF signaling",
+                    "path.2.type": "Pathway",
+                    "path.3.relation": np.nan,
+                    "path.3.condition": np.nan,
+                    "path.4.id": np.nan,
+                    "path.4.name": np.nan,
+                    "path.4.type": np.nan,
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame, target_index="auto")
+        self.assertFalse(ranked["path.2.id"].isna().any())
+        self.assertFalse(ranked["path.2.name"].isna().any())
+        self.assertEqual(set(ranked["path.2.id"]), {"PW1", "PW2"})
+        self.assertEqual(set(ranked["path.2.name"]), {"HIF1A pathway", "VEGF signaling"})
+
+        explicit_p4 = rankgraph.rank(frame, target_index="path.4")
+        self.assertEqual(list(explicit_p4["path.2.id"]), ["PW1"])
+
+    def test_rank_target_group_df_positional_cautions_mixed_valid_and_retracted(self):
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "interact_with",
+                    "path.1.info_source": "['DrugBank']",
+                    "path.1.info_source_length": 1,
+                    "path.1.condition": "2024",
+                    "cautions": "",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 3,
+                    "path.1.condition": "[RETRACTED]",
+                    "cautions": "['RETRACTED']",
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                },
+            ]
+        )
+        target_group_df = pd.DataFrame(
+            [
+                {
+                    "path.0.name": ["TP53", "KRAS"],
+                    "path.0.id": ["G1", "G2"],
+                    "path.1.condition": ["2024", "[RETRACTED]"],
+                    "cautions": ["", "['RETRACTED']"],
+                    "path.1.info_source_length": [1, 3],
+                    "path.2.id": "D_MIX",
+                    "path.2.name": "Mixed Target",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.name": ["MYC", "EGFR"],
+                    "path.0.id": ["G3", "G4"],
+                    "path.1.condition": ["[RETRACTED]", "2024"],
+                    "cautions": ["", "['REAGENT_INDUCIBLE_SYSTEM']"],
+                    "path.1.info_source_length": [2, 2],
+                    "path.2.id": "D_ALL_NOISE",
+                    "path.2.name": "Noise Target",
+                    "path.2.type": "Disease",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame, target_group_df=target_group_df)
+        self.assertEqual(list(ranked["path.2.id"]), ["D_MIX"])
+        self.assertEqual(int(ranked.iloc[0]["path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.iloc[0]["path.2.info_source_count"]), 1)
+
+    def test_rank_match_count_coalesces_nan_source_ids(self):
+        import numpy as np
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['OMIM']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D2",
+                    "path.2.name": "lung cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "EGFR",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['OMIM']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D2",
+                    "path.2.name": "lung cancer",
+                    "path.2.type": "Disease",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame, metrics=["match_count"]).set_index("path.2.id")
+        self.assertEqual(int(ranked.loc["D1", "path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.loc["D2", "path.2.match_count"]), 2)
+
+    def test_rank_preserves_homonyms_when_any_row_has_nan_target_id(self):
+        import numpy as np
+
+        base_rows = [
+            {
+                "path.0.id": "G1",
+                "path.0.name": "GENE1",
+                "path.0.type": "Gene",
+                "path.1.relation": "interact_with",
+                "path.1.info_source": "['DrugBank']",
+                "path.1.info_source_length": 1,
+                "path.2.id": "CHEM:1",
+                "path.2.name": "Shared label",
+                "path.2.type": "Chemical",
+            },
+            {
+                "path.0.id": "G2",
+                "path.0.name": "GENE2",
+                "path.0.type": "Gene",
+                "path.1.relation": "interact_with",
+                "path.1.info_source": "['CHEBI']",
+                "path.1.info_source_length": 1,
+                "path.2.id": "CHEM:2",
+                "path.2.name": "Shared label",
+                "path.2.type": "Chemical",
+            },
+            {
+                "path.0.id": "G3",
+                "path.0.name": "GENE3",
+                "path.0.type": "Gene",
+                "path.1.relation": "co_mentioned",
+                "path.1.info_source": "['WebSearch:PubMed']",
+                "path.1.info_source_length": 1,
+                "path.2.id": "CHEM:2",
+                "path.2.name": "shared label",
+                "path.2.type": "Chemical",
+            },
+        ]
+
+        # Variant A: NaN-ID case variant alongside homonyms
+        frame_same_label = pd.DataFrame(
+            base_rows
+            + [
+                {
+                    "path.0.id": "G4",
+                    "path.0.name": "GENE4",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": np.nan,
+                    "path.2.name": "shared label",
+                    "path.2.type": "Chemical",
+                }
+            ]
+        )
+        ranked_a = rankgraph.rank(frame_same_label)
+        self.assertFalse(any(c.startswith("_m3a_") for c in ranked_a.columns))
+        self.assertEqual(len(ranked_a), 3)
+        by_id_a = ranked_a.dropna(subset=["path.2.id"]).set_index("path.2.id")
+        self.assertEqual(set(by_id_a.index), {"CHEM:1", "CHEM:2"})
+        self.assertEqual(int(by_id_a.loc["CHEM:1", "path.2.match_count"]), 1)
+        self.assertEqual(int(by_id_a.loc["CHEM:2", "path.2.match_count"]), 2)
+        nan_row_a = ranked_a[ranked_a["path.2.id"].isna()]
+        self.assertEqual(len(nan_row_a), 1)
+        self.assertEqual(int(nan_row_a.iloc[0]["path.2.match_count"]), 1)
+
+        # Variant B: Unrelated NaN-ID target row must not collapse CHEM:1 / CHEM:2
+        frame_unrelated_nan = pd.DataFrame(
+            base_rows
+            + [
+                {
+                    "path.0.id": "G4",
+                    "path.0.name": "GENE4",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": np.nan,
+                    "path.2.name": "Aspirin",
+                    "path.2.type": "Chemical",
+                }
+            ]
+        )
+        ranked_b = rankgraph.rank(frame_unrelated_nan)
+        self.assertEqual(len(ranked_b), 3)
+        by_id_b = ranked_b.dropna(subset=["path.2.id"]).set_index("path.2.id")
+        self.assertEqual(set(by_id_b.index), {"CHEM:1", "CHEM:2"})
+        self.assertEqual(int(by_id_b.loc["CHEM:1", "path.2.match_count"]), 1)
+        self.assertEqual(int(by_id_b.loc["CHEM:2", "path.2.match_count"]), 2)
+        aspirin_row = ranked_b[ranked_b["path.2.name"] == "Aspirin"]
+        self.assertEqual(len(aspirin_row), 1)
+        self.assertEqual(int(aspirin_row.iloc[0]["path.2.match_count"]), 1)
+
+        # Variant C: Pre-aggregated target_group_df also preserves homonyms + NaN-ID row
+        pre_grouped = rankgraph._query_df2count_df(frame_unrelated_nan)
+        ranked_c = rankgraph.rank(frame_unrelated_nan, target_group_df=pre_grouped)
+        self.assertEqual(len(ranked_c), 3)
+        by_id_c = ranked_c.dropna(subset=["path.2.id"]).set_index("path.2.id")
+        self.assertEqual(int(by_id_c.loc["CHEM:1", "path.2.match_count"]), 1)
+        self.assertEqual(int(by_id_c.loc["CHEM:2", "path.2.match_count"]), 2)
+
+    def test_rank_info_source_length_handles_nonfinite_strings_and_bools(self):
+        import numpy as np
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "G1",
+                    "path.0.name": "TP53",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.info_source_length": 2,
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "G2",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": "NaN",
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "G3",
+                    "path.0.name": "EGFR",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": "inf",
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "G4",
+                    "path.0.name": "BRAF",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": np.bool_(True),
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+            ]
+        )
+
+        ranked = rankgraph.rank(frame)
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(int(ranked.iloc[0]["path.2.info_source_count"]), 2)
+        self.assertTrue(np.isfinite(float(ranked.iloc[0]["path.2.info_source_probability"])))
+        self.assertAlmostEqual(float(ranked.iloc[0]["path.2.info_source_probability"]), 0.25, places=6)
+
+    def test_rank_mixed_nan_and_populated_source_ids_consistent_across_metrics(self):
+        import numpy as np
+
+        frame = pd.DataFrame(
+            [
+                {
+                    "path.0.id": "3845",
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.info_source_length": 2,
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "KRAS",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": np.nan,
+                    "path.2.id": "D1",
+                    "path.2.name": "pancreatic cancer",
+                    "path.2.type": "Disease",
+                },
+                # Ambiguous homonym source names must stay distinct
+                {
+                    "path.0.id": "ID:1",
+                    "path.0.name": "SharedSrc",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['ClinVar']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D2",
+                    "path.2.name": "lung cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": "ID:2",
+                    "path.0.name": "SharedSrc",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "associated_with",
+                    "path.1.info_source": "['OMIM']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D2",
+                    "path.2.name": "lung cancer",
+                    "path.2.type": "Disease",
+                },
+                {
+                    "path.0.id": np.nan,
+                    "path.0.name": "SharedSrc",
+                    "path.0.type": "Gene",
+                    "path.1.relation": "co_mentioned",
+                    "path.1.info_source": "['WebSearch:PubMed']",
+                    "path.1.info_source_length": 1,
+                    "path.2.id": "D2",
+                    "path.2.name": "lung cancer",
+                    "path.2.type": "Disease",
+                },
+            ]
+        )
+
+        # Single-target consistency check for ("3845", "KRAS") + (np.nan, "KRAS")
+        d1_only = rankgraph.rank(frame.iloc[:2].copy()).iloc[0]
+        self.assertEqual(int(d1_only["path.2.match_count"]), 1)
+        self.assertAlmostEqual(float(d1_only["path.2.match_probability"]), 1.0, places=6)
+        self.assertEqual(int(d1_only["path.2.info_source_count"]), 2)
+        self.assertAlmostEqual(float(d1_only["path.2.info_source_probability"]), 1.0, places=6)
+
+        # Multi-target check: D1 has 1 source (KRAS), D2 has 3 distinct sources (ID:1, ID:2, name:SharedSrc)
+        ranked = rankgraph.rank(frame).set_index("path.2.id")
+        self.assertEqual(int(ranked.loc["D1", "path.2.match_count"]), 1)
+        self.assertEqual(int(ranked.loc["D2", "path.2.match_count"]), 3)
+        self.assertAlmostEqual(float(ranked.loc["D1", "path.2.match_probability"]), 0.25, places=6)
+        self.assertAlmostEqual(float(ranked.loc["D2", "path.2.match_probability"]), 0.75, places=6)
+
+
 if __name__ == "__main__":
     unittest.main()

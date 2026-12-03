@@ -46,6 +46,9 @@ INFO_SOURCE_CANONICAL_ALIASES = {
     "clinicaltrials": "ClinicalTrials",
     "clinicaltrials.gov": "ClinicalTrials",
     "clinicaltrails": "ClinicalTrials",
+    "clinicaltrails.gov": "ClinicalTrials",
+    "drugcentral": "DrugCentral",
+    "repodb": "REPODB",
     "gwas_cataog": "GWAS_Catalog",
     "gwas catalog": "GWAS_Catalog",
     "gwas_catalog": "GWAS_Catalog",
@@ -53,13 +56,32 @@ INFO_SOURCE_CANONICAL_ALIASES = {
     "gwascatalog": "GWAS_Catalog",
     "ebi gwas catalog": "GWAS_Catalog",
     "nhgri-ebi gwas catalog": "GWAS_Catalog",
+    "intact": "IntAct",
+    "biogrid": "BioGRID",
 }
 
 INFO_SOURCE_QUERY_ALIASES = {
     "ClinicalTrials": [
         "ClinicalTrials",
         "ClinicalTrails",
+        "CLINICALTRAILS",
+        "CLINICALTRIALS",
         "ClinicalTrials.gov",
+    ],
+    "DrugCentral": [
+        "DrugCentral",
+        "DRUGCENTRAL",
+    ],
+    "REPODB": [
+        "REPODB",
+    ],
+    "IntAct": [
+        "IntAct",
+        "INTACT",
+    ],
+    "BioGRID": [
+        "BioGRID",
+        "BIOGRID",
     ],
     "GWAS_Catalog": [
         "GWAS_Catalog",
@@ -80,13 +102,15 @@ DEFAULT_CATALOG: Dict[str, Any] = {
         "requires_fields": ["original_relation", "info_source", "condition", "relation_confidence"],
     },
     "source_quality_tiers": {
-        "curated_clinical": ["ClinVar", "ClinVar_gene", "OMIM", "MEDGEN", "ORPHANET", "DrugBank", "DrugCentral", "DRUGCENTRAL", "IUPHAR", "PHARMGKB", "ClinicalTrials", "ClinicalTrails", "REPODB"],
+        "curated_clinical": ["ClinVar", "ClinVar_gene", "OMIM", "MEDGEN", "ORPHANET", "DrugBank", "DrugCentral", "DRUGCENTRAL", "IUPHAR", "PHARMGKB", "ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS", "REPODB"],
         "curated_genetic_association": ["GWAS_Catalog", "GWAS_cataog"],
         "curated_biological": ["GOA", "GOA_mm", "GENEONTOLOGY", "Reactome", "Reactome_anno", "KEGG", "KEGG_anno", "KEGG_anno_mm", "RHEA", "CORUM", "IntAct", "INTACT", "BioGRID", "BIOGRID", "BioGRID_hs", "BioGRID_mm", "SIGNOR", "UNIPROT", "UNIPROT_human", "UNIPROT_rodents"],
         "single_cell_curated": ["CellMarker", "CellMarker_mm", "PanglaoDB", "CellTaxonomy", "CellChat", "CellTalkDB", "CellTalkDB_mm", "SCENIC", "SCENIC_mm"],
         "ontology": ["CL", "CLO", "CELLLINEONTOLOGY", "UBERON", "GO", "GO-PLUS", "HPO", "HUMAN PHENOTYPE ONTOLOGY", "MONDO", "DOID", "BTO", "CHEBI", "EFO", "PATO", "NCIT", "SNOMED_CT", "MEDDRA", "MESH", "MPATH", "NBO", "UPHENO", "UPHENO_ALL_WITH_RELATIONS", "XREF", "MA", "EMAPA", "FOODON"],
         "integrated_network": ["PrimeKG", "Bioportal", "AGRKB", "AGRKB_Disease", "AGRKB_EXPRESSION", "AGRKB_GENE", "BioSNAP_ChCh-Miner", "BioSNAP_ChChSe-Decagon", "BioSNAP_ChG-Miner", "BioSNAP_ChSe-Decagon", "BioSNAP_DCh-Miner", "BioSNAP_DG-Miner"],
         "predicted_or_text_mined": ["StringDB", "STITCH", "StingDB", "StingDB_mm", "SIDER", "PubMed text-mined"],
+        "web_literature": ["WebSearch:PubMed", "WebSearch:EuropePMC", "WebSearch:ClinicalTrials"],
+        "web_general": ["WebSearch:DDG", "WebSearch:Bing", "WebSearch:Web"],
     },
     "intents": [
         {
@@ -114,7 +138,7 @@ DEFAULT_CATALOG: Dict[str, Any] = {
             "keywords": ["drug", "chemical", "compound", "therapy", "treatment", "inhibitor", "agonist", "antagonist", "repurposing", "repositioning"],
             "source_type": "Gene", "target_type": "Chemical",
             "relations": ["pharmaco_effect_on", "interact_with", "regulated"],
-            "primary_info_sources": ["DrugBank", "DrugCentral", "DRUGCENTRAL", "IUPHAR", "PHARMGKB", "DrugCentral_hs", "DrugCentral_mm"],
+            "primary_info_sources": ["DrugBank", "DrugCentral", "DRUGCENTRAL", "IUPHAR", "PHARMGKB", "DrugCentral_hs", "DrugCentral_mm", "ClinicalTrials", "ClinicalTrails", "CLINICALTRAILS", "REPODB"],
             "fallback_info_sources": ["STITCH", "BIOSNAP_ChG-Miner", "BIOSNAP_DG-Miner", "PrimeKG"],
             "default_hops": 1, "allow_multihop": True,
             "avoid_relations": ["co_mentioned", "no_relation"],
@@ -172,10 +196,52 @@ DEFAULT_CATALOG: Dict[str, Any] = {
     ],
 }
 
+
+def _build_catalog_canonical_case_map(catalog: Dict[str, Any]) -> Dict[str, str]:
+    variants_by_fold: Dict[str, set[str]] = {}
+    for names in catalog.get("source_quality_tiers", {}).values():
+        for name in names:
+            text = str(name).strip()
+            if text:
+                variants_by_fold.setdefault(text.casefold(), set()).add(text)
+    for intent_cfg in catalog.get("intents", []):
+        for field in ("primary_info_sources", "fallback_info_sources", "info_sources"):
+            for name in intent_cfg.get(field, []) or []:
+                text = str(name).strip()
+                if text:
+                    variants_by_fold.setdefault(text.casefold(), set()).add(text)
+    return {
+        fold: next(iter(variants))
+        for fold, variants in variants_by_fold.items()
+        if len(variants) == 1
+    }
+
+
+_CATALOG_CANONICAL_CASE_MAP = _build_catalog_canonical_case_map(DEFAULT_CATALOG)
+
+
+def _registered_raw_info_sources(catalog: Optional[Dict[str, Any]] = None) -> set[str]:
+    cat = catalog or DEFAULT_CATALOG
+    raw: set[str] = set()
+    for names in cat.get("source_quality_tiers", {}).values():
+        raw.update(str(name).strip() for name in names if str(name).strip())
+    for intent_cfg in cat.get("intents", []):
+        for field in ("primary_info_sources", "fallback_info_sources", "info_sources"):
+            for name in intent_cfg.get(field, []) or []:
+                text = str(name).strip()
+                if text:
+                    raw.add(text)
+    for aliases in INFO_SOURCE_QUERY_ALIASES.values():
+        raw.update(str(alias).strip() for alias in aliases if str(alias).strip())
+    return raw
+
+
 QUALITY_WEIGHT = {
     "curated_clinical": 1.0, "curated_genetic_association": 0.95, "curated_biological": 0.92, "single_cell_curated": 0.90,
-    "ontology": 0.82, "integrated_network": 0.68, "predicted_or_text_mined": 0.45, "unknown": 0.55,
+    "ontology": 0.82, "integrated_network": 0.68, "predicted_or_text_mined": 0.45,
+    "web_literature": 0.45, "web_general": 0.25, "unknown": 0.55,
 }
+SOURCE_HINTS = {"chemical":"drug_target_or_repositioning"}
 TARGET_HINTS = {"cell":"cell_marker_annotation", "chemical":"drug_target_or_repositioning", "disease":"disease_gene_or_variant", "phenotype":"disease_gene_or_variant", "pathway":"pathway_function_enrichment", "process":"pathway_function_enrichment", "function":"pathway_function_enrichment", "cell_component":"pathway_function_enrichment", "protein":"ppi_or_protein_complex", "tissue":"anatomy_or_trajectory"}
 RELATION_HINTS = {"marker_of":"cell_marker_annotation", "produce":"cell_marker_annotation", "pharmaco_effect_on":"drug_target_or_repositioning", "causally_related_to":"disease_gene_or_variant", "disease_relation":"disease_gene_or_variant", "participate_in":"pathway_function_enrichment", "functionally_related_to":"pathway_function_enrichment", "interact_with":"ppi_or_protein_complex", "regulated":"regulatory_network", "regulate":"regulatory_network", "develope_into":"anatomy_or_trajectory", "spatially_related_to":"anatomy_or_trajectory"}
 
@@ -196,23 +262,24 @@ def load_policy_catalog(path: Optional[str] = None) -> Dict[str, Any]:
     return DEFAULT_CATALOG
 
 
-def split_csv(value: Optional[Any]) -> List[str]:
+def split_csv(value: Optional[Any], *, case_sensitive: bool = False) -> List[str]:
     if value is None:
         return []
     if isinstance(value, (list, tuple, set)):
         out: List[str] = []
         for item in value:
-            out.extend(split_csv(item))
-        return _dedupe(out)
+            out.extend(split_csv(item, case_sensitive=case_sensitive))
+        return _dedupe(out, case_sensitive=case_sensitive)
     return [x.strip() for x in str(value).split(",") if x.strip()]
 
 
-def _dedupe(items: Iterable[str]) -> List[str]:
+def _dedupe(items: Iterable[str], *, case_sensitive: bool = False) -> List[str]:
     seen = set(); out = []
     for item in items:
-        key = str(item).strip().casefold()
-        if key and key not in seen:
-            seen.add(key); out.append(str(item).strip())
+        text = str(item).strip()
+        key = text if case_sensitive else text.casefold()
+        if text and key not in seen:
+            seen.add(key); out.append(text)
     return out
 
 
@@ -294,22 +361,62 @@ def canonicalize_info_source(value: Optional[Any]) -> str:
     for token in tokens:
         key = _norm(token).replace("_", " ").replace("-", " ")
         key_compact = key.replace(" ", "_")
-        mapped = INFO_SOURCE_CANONICAL_ALIASES.get(key) or INFO_SOURCE_CANONICAL_ALIASES.get(key_compact)
+        if key_compact.startswith(("clinicaltrials:", "clinicaltrails:")):
+            mapped = "ClinicalTrials"
+        elif key_compact.startswith("drugcentral:"):
+            mapped = "DrugCentral"
+        elif key_compact.startswith("repodb:"):
+            mapped = "REPODB"
+        else:
+            mapped = (
+                INFO_SOURCE_CANONICAL_ALIASES.get(key)
+                or INFO_SOURCE_CANONICAL_ALIASES.get(key_compact)
+                or _CATALOG_CANONICAL_CASE_MAP.get(_norm(token))
+            )
         canonical.append(mapped or token)
     return "|".join(_dedupe(canonical))
 
 
 def canonicalize_info_sources(values: Optional[Any]) -> List[str]:
-    return _dedupe([canonicalize_info_source(token) or token for token in split_csv(values)])
+    return _dedupe(
+        [canonicalize_info_source(token) or token for token in split_csv(values)],
+    )
+
+
+def normalize_query_info_sources(
+    values: Optional[Any],
+    catalog: Optional[Dict[str, Any]] = None,
+) -> List[str]:
+    """Normalize user info_source filters while preserving distinct raw KG tokens."""
+    registered = _registered_raw_info_sources(catalog)
+    seen: set[str] = set()
+    out: List[str] = []
+    for token in split_csv(values, case_sensitive=True):
+        if token in registered:
+            resolved = token
+            key = token
+        else:
+            resolved = canonicalize_info_source(token) or token
+            key = resolved if resolved in registered else resolved.casefold()
+        if resolved and key not in seen:
+            seen.add(key)
+            out.append(resolved)
+    return out
 
 
 def expand_info_source_filter(values: Optional[Any]) -> List[str]:
     """Expand canonical source names to legacy KG source spellings for querying."""
     expanded: List[str] = []
-    for token in split_csv(values):
+    for token in split_csv(values, case_sensitive=True):
         canonical = canonicalize_info_source(token) or token
-        expanded.extend(INFO_SOURCE_QUERY_ALIASES.get(canonical, [canonical]))
-    return _dedupe(expanded)
+        aliases = INFO_SOURCE_QUERY_ALIASES.get(canonical)
+        if aliases:
+            expanded.extend(aliases)
+        else:
+            expanded.append(canonical)
+            if token != canonical:
+                expanded.append(token)
+    return _dedupe(expanded, case_sensitive=True)
 
 
 def _intent_cfg(catalog: Dict[str, Any], name: str) -> Dict[str, Any]:
@@ -334,6 +441,14 @@ def infer_intent(question: Optional[str] = None, source_type: Optional[str] = No
         if "enrich" in tl and (not target_type or _norm(target_type) in {"pathway", "process", "function", "cell_component"}):
             add("pathway_function_enrichment", 3, f"task={task}")
         if "trajectory" in tl: add("anatomy_or_trajectory", 3, f"task={task}")
+    if not task and (_norm(source_type) == "chemical" or _norm(target_type) == "chemical"):
+        add(
+            "drug_target_or_repositioning",
+            20.0,
+            f"chemical_priority(source_type={source_type or '*'}, target_type={target_type or '*'})",
+        )
+    elif _norm(source_type) in SOURCE_HINTS:
+        add(SOURCE_HINTS[_norm(source_type)], 2.0, f"source_type={source_type}")
     add(TARGET_HINTS.get(_norm(target_type), ""), 2.0, f"target_type={target_type}")
     for rel in split_csv(relation):
         add(RELATION_HINTS.get(_norm(rel), ""), 2.5, f"relation={rel}")
@@ -357,6 +472,10 @@ def source_quality_tier(info_source: Any, catalog: Optional[Dict[str, Any]] = No
         return "unknown"
     text = "|".join(_norm(token) for token in canonical_tokens if token)
     pieces = [_norm(token) for token in canonical_tokens if token]
+    if any(p.startswith("websearch:") for p in pieces):
+        if any(k in text for k in ("pubmed", "europepmc", "clinicaltrials")):
+            return "web_literature"
+        return "web_general"
     for tier, names in catalog.get("source_quality_tiers", {}).items():
         names_l = {_norm(x) for x in names}
         if text in names_l or any(p in names_l for p in pieces):
@@ -390,7 +509,7 @@ def select_kg_policy(question: Optional[str] = None, source_type: Optional[str] 
     cfg = _intent_cfg(catalog, intent or inferred["intent"])
     raw_relations = split_csv(relation)
     explicit_relations, unknown_relations, relation_aliases = resolve_relation_aliases(relation, schema_file=schema_file)
-    explicit_sources = canonicalize_info_sources(info_source)
+    explicit_sources = normalize_query_info_sources(info_source, catalog=catalog)
     catalog_relations, catalog_unknown, catalog_aliases = resolve_relation_aliases(cfg.get("relations", []), schema_file=schema_file)
     relations_explicitly_dropped = bool(raw_relations and relation_aliases and not explicit_relations)
     relations = explicit_relations if (explicit_relations or relations_explicitly_dropped) else catalog_relations
@@ -449,9 +568,14 @@ def select_kg_policy(question: Optional[str] = None, source_type: Optional[str] 
         warnings.append(f"Resolved relation aliases: {relation_aliases}")
     if unknown_relations:
         warnings.append(f"Unknown KG relation(s): {unknown_relations}")
+    resolved_target_type = target_type
+    if not resolved_target_type:
+        cfg_target = cfg.get("target_type")
+        if cfg_target and (_norm(cfg_target) != _norm(source_type) or _norm(cfg.get("source_type")) == _norm(cfg_target)):
+            resolved_target_type = cfg_target
     return {
         "use_kg": use_kg, "kg_policy": kg_policy, "intent": intent or inferred["intent"], "intent_confidence": confidence,
-        "source_type": source_type or cfg.get("source_type"), "target_type": target_type or cfg.get("target_type"),
+        "source_type": source_type or cfg.get("source_type"), "target_type": resolved_target_type,
         "relations": relations, "primary_info_sources": sources, "info_sources": sources, "fallback_info_sources": fallback,
         "source_quality_tiers": {s: source_quality_tier(s, catalog) for s in sources}, "max_hops": max_hops, "hops": max_hops,
         "allow_multihop": bool(cfg.get("allow_multihop", max_hops > 1)), "avoid_relations": list(cfg.get("avoid_relations", ["co_mentioned", "no_relation"])),

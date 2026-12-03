@@ -15,8 +15,10 @@ import networkx as nx
 import pandas as pd
 
 try:
-    from kgpolicy import source_quality_tier, source_quality_weight
+    from kgpolicy import canonicalize_info_source, source_quality_tier, source_quality_weight
 except Exception:  # pragma: no cover
+    def canonicalize_info_source(info_source):
+        return ""
     def source_quality_tier(info_source):
         return "unknown"
     def source_quality_weight(info_source):
@@ -34,6 +36,71 @@ try:
     from task_contract import TaskContract
 except Exception:  # pragma: no cover
     TaskContract = None
+
+try:
+    from entity_align import (
+        _greek_ascii,
+        entity_match_variants,
+        is_negative_polarity_row,
+        is_noise_evidence_row,
+        normalize_entity_key,
+    )
+except Exception:  # pragma: no cover
+    def _greek_ascii(text):
+        return str(text or "")
+
+    def normalize_entity_key(name):
+        return re.sub(r"[^a-z0-9]+", " ", str(name or "").casefold()).strip()
+
+    def entity_match_variants(name):
+        norm = normalize_entity_key(name)
+        return [norm] if norm else []
+
+    def is_noise_evidence_row(row_or_mapping):
+        if row_or_mapping is None:
+            return False
+        getter = row_or_mapping.get if hasattr(row_or_mapping, "get") else lambda k, d=None: getattr(row_or_mapping, k, d)
+        cond = " ".join(
+            str(getter(k, "") or "")
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+        ).casefold()
+        return any(tok in cond for tok in ("retracted", "reagent_inducible_system"))
+
+    def is_negative_polarity_row(row_or_mapping):
+        if row_or_mapping is None:
+            return False
+        getter = row_or_mapping.get if hasattr(row_or_mapping, "get") else lambda k, d=None: getattr(row_or_mapping, k, d)
+        for key in ("evidence.polarity", "evidence_polarity", "polarity"):
+            val = str(getter(key, "") or "").strip().casefold()
+            if val == "negative":
+                return True
+        cond = " ".join(
+            str(getter(k, "") or "")
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+        ).casefold()
+        if re.search(r"\bpolarity\s*=\s*negative\b", cond):
+            return True
+        if any(
+            tok in cond
+            for tok in (
+                "no_effect_or_association",
+                "not_supported",
+                "not_associated",
+                "failed_endpoint",
+                "lack_of_efficacy",
+                "trial_terminated",
+                "trial_withdrawn",
+                "trial_stopped",
+                "trial_suspended",
+            )
+        ):
+            return True
+        return bool(
+            re.search(
+                r"(?<![A-Za-z0-9_-])(?<!non )(?<!non_)(?<!no )(?<!not )(?<!without )antagonis(?:m|tic)\b",
+                cond,
+            )
+        )
 
 
 def _contract_value(contract, key, default=None):
@@ -436,6 +503,54 @@ def _clean_text(value):
     return str(value).strip() if _has_text(value) else ""
 
 
+def _clean_scalar_or_list_text(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        parts = [_clean_scalar_or_list_text(item) for item in value]
+        return " ; ".join(part for part in parts if part)
+    if hasattr(value, "__iter__") and not isinstance(value, (str, bytes, bytearray, dict)):
+        if getattr(value, "ndim", 1) == 0 and hasattr(value, "item"):
+            return _clean_text(value.item())
+        parts = [_clean_scalar_or_list_text(item) for item in value]
+        return " ; ".join(part for part in parts if part)
+    return _clean_text(value)
+
+
+def _coerce_bool_value(value):
+    if value is None:
+        return False
+    try:
+        if pd.isna(value):
+            return False
+    except (TypeError, ValueError):
+        pass
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().casefold()
+    if text in {"", "false", "0", "0.0", "no", "n", "f", "nan", "none", "null"}:
+        return False
+    if text in {"true", "1", "1.0", "yes", "y", "t"}:
+        return True
+    try:
+        num = float(text)
+    except ValueError:
+        return False
+    return bool(num) if math.isfinite(num) else False
+
+
+def _coerce_bool_series(series):
+    if series is None:
+        return pd.Series(dtype=bool)
+    if series.empty:
+        return pd.Series(False, index=series.index, dtype=bool)
+    if pd.api.types.is_bool_dtype(series):
+        return series.fillna(False).astype(bool)
+    return series.map(_coerce_bool_value).astype(bool)
+
+
 def _entity_terms(value):
     text = _clean_text(value)
     if not text:
@@ -451,12 +566,25 @@ def _entity_terms(value):
 
 
 def _entity_in_text(entity, text):
-    haystack = _clean_text(text).casefold()
-    if not haystack:
+    raw_text = _clean_text(text)
+    if not raw_text:
         return False
+    haystack = raw_text.casefold()
+    folded_haystack = _greek_ascii(raw_text).casefold()
+    norm_haystack = normalize_entity_key(raw_text)
+    compact_haystack = norm_haystack.replace(" ", "")
     for term in _entity_terms(entity):
         needle = term.casefold()
         if len(needle) >= 2 and needle in haystack:
+            return True
+        folded_needle = _greek_ascii(term).casefold()
+        if len(folded_needle) >= 2 and folded_needle in folded_haystack:
+            return True
+        norm_term = normalize_entity_key(term)
+        if len(norm_term) >= 2 and norm_term in norm_haystack:
+            return True
+        compact_term = norm_term.replace(" ", "")
+        if len(compact_term) >= 4 and compact_term in compact_haystack:
             return True
     return False
 
@@ -468,6 +596,8 @@ WEAK_RELATION_PATTERNS = [
     r"text[-_ ]?min",
     r"literature[-_ ]?min",
     r"abstract",
+    r"websearch:",
+    r"web_supplement",
 ]
 
 
@@ -684,9 +814,10 @@ CURATED_SOURCE_HINTS = {
     "clinvar", "omim", "medgen", "orphanet", "hpo", "mondo", "doid", "reactome", "kegg", "goa", "rhea",
     "biogrid", "intact", "corum", "uniprot", "chebi", "hmdb", "foodon", "metacyc",
     "gwas_catalog", "gwas catalog", "gwas_cataog",
+    "clinicaltrials", "clinicaltrails", "repodb",
 }
 NETWORK_OR_PREDICTED_SOURCE_HINTS = {
-    "string", "stringdb", "stitch", "biosnap", "primekg", "sider", "repodb", "scenic",
+    "string", "stringdb", "stitch", "biosnap", "primekg", "sider", "scenic",
 }
 MAPPING_RELATIONS = {"equals_to", "same_as", "xref", "mapped_to"}
 NON_ASSERTIVE_RELATIONS = {"no_relation"}
@@ -694,14 +825,46 @@ NON_ASSERTIVE_RELATIONS = {"no_relation"}
 
 def _source_quality(row):
     """Coarse source-quality tier from edge-level info_source metadata."""
-    text = _clean_text(row.get("info_source")).casefold()
-    if not text:
+    raw = _clean_text(row.get("info_source"))
+    if not raw:
         return "unspecified_source"
-    if any(hint in text for hint in CURATED_SOURCE_HINTS):
+    text = raw.casefold()
+    canon = _clean_text(canonicalize_info_source(raw)).casefold()
+    tier = source_quality_tier(raw)
+    if "websearch:" in text or tier in {"web_literature", "web_general"}:
+        return "other_source"
+    if tier in {"curated_clinical", "curated_genetic_association", "curated_biological"} or any(
+        hint in text or (canon and hint in canon) for hint in CURATED_SOURCE_HINTS
+    ):
         return "curated_or_manual_source"
-    if any(hint in text for hint in NETWORK_OR_PREDICTED_SOURCE_HINTS):
+    if any(hint in text for hint in NETWORK_OR_PREDICTED_SOURCE_HINTS) or tier in {
+        "integrated_network",
+        "predicted_or_text_mined",
+    }:
         return "network_textmined_or_predicted_source"
     return "other_source"
+
+
+def _noise_reason(row):
+    getter = row.get if hasattr(row, "get") else lambda k, d=None: getattr(row, k, d)
+    ev_cautions = _normalize_cautions(getter("evidence.cautions"))
+    noise_detected = is_noise_evidence_row(row)
+    if not noise_detected and ev_cautions:
+        caution_tokens = {tok.strip() for tok in ev_cautions.split(";") if tok.strip()}
+        noise_detected = bool(caution_tokens & {"RETRACTED", "REAGENT_INDUCIBLE_SYSTEM"})
+    if not noise_detected:
+        return ""
+    parts = [
+        _clean_scalar_or_list_text(getter(k))
+        for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition")
+    ]
+    parts.extend(_normalize_cautions(getter(k)) for k in ("cautions", "evidence.cautions"))
+    cond_text = " ".join(part for part in parts if part).casefold()
+    if "retracted" in cond_text:
+        return "retracted"
+    if "reagent_inducible_system" in cond_text:
+        return "reagent_inducible_system"
+    return "noise"
 
 
 def _evidence_strength(row, support_class):
@@ -715,6 +878,11 @@ def _evidence_strength(row, support_class):
     except Exception:
         confidence = None
 
+    noise_reason = _noise_reason(row)
+    if noise_reason == "retracted":
+        return "weak_noise_retracted"
+    if noise_reason:
+        return "weak_noise_reagent"
     if relation in NON_ASSERTIVE_RELATIONS:
         return "not_biological_support"
     if relation in MAPPING_RELATIONS:
@@ -738,10 +906,14 @@ def _ensure_edge_support_columns(evidence):
     source_qualities = []
     strengths = []
     review_required = []
+    is_noise_flags = []
+    noise_reasons = []
     evidence_groups = []
     answer_roles = []
     boundary_notes = []
     for _, row in evidence.iterrows():
+        noise_reason = _noise_reason(row)
+        noise_flag = bool(noise_reason)
         support_class, detail_score, note = _co_mentioned_edge_review(row)
         # Do not let non-relation metadata hide co-mention/co-occurrence evidence.
         if support_class == "structured_relation" and _edge_is_co_mentioned(row):
@@ -755,7 +927,9 @@ def _ensure_edge_support_columns(evidence):
         notes.append(note)
         source_qualities.append(quality)
         strengths.append(strength)
-        review_required.append(strength.startswith("weak") or strength in {"mapping_only", "not_biological_support"})
+        is_noise_flags.append(noise_flag)
+        noise_reasons.append(noise_reason)
+        review_required.append(noise_flag or strength.startswith("weak") or strength in {"mapping_only", "not_biological_support"})
         if classify_evidence_row is not None:
             boundary = classify_evidence_row(row.to_dict())
             evidence_groups.append(boundary.get("evidence_group", "background"))
@@ -771,6 +945,8 @@ def _ensure_edge_support_columns(evidence):
     evidence["source_quality"] = source_qualities
     evidence["evidence_strength"] = strengths
     evidence["manual_review_required"] = review_required
+    evidence["is_noise"] = is_noise_flags
+    evidence["noise_reason"] = noise_reasons
     evidence["evidence_group"] = evidence_groups
     evidence["answer_role"] = answer_roles
     evidence["evidence_boundary_note"] = boundary_notes
@@ -882,15 +1058,71 @@ def _normalize_path_rows(df, provenance_file=None):
 
 
 def _row_first(row, candidates, default=""):
-    """Return the first non-empty value from a row, falling back to the first present value."""
-    present = []
+    """Return the first non-empty value from a row, falling back to default."""
+    keys = row.index if hasattr(row, "index") else row
     for col in candidates:
-        if col in row.index:
+        if col and col in keys:
             value = row.get(col)
-            present.append(value)
             if _has_text(value):
                 return value
-    return present[0] if present else default
+    return default
+
+
+def _normalize_pub_year(value):
+    if not _has_text(value):
+        return ""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            fval = float(value)
+            if math.isfinite(fval) and fval.is_integer():
+                return str(int(fval))
+        except Exception:
+            pass
+    text = _clean_text(value)
+    match = re.match(r"^(\d{4})\.0+$", text)
+    if match:
+        return match.group(1)
+    return text
+
+
+def _normalize_polarity_value(value):
+    if not _has_text(value):
+        return ""
+    text = _clean_text(value)
+    if text.startswith("[") and text.endswith("]"):
+        parsed = _parse_list_field(text)
+        text = _clean_text(parsed[0]) if parsed else ""
+    low = text.casefold()
+    if low in {"negative", "neg", "-1", "false", "contradict"}:
+        return "negative"
+    if low in {"positive", "pos", "1", "true", "support"}:
+        return "positive"
+    return ""
+
+
+def _normalize_cautions(value):
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        items = list(value)
+    elif hasattr(value, "__iter__") and not isinstance(value, (str, bytes, bytearray, dict)):
+        if getattr(value, "ndim", 1) == 0 and hasattr(value, "item"):
+            items = [value.item()]
+        else:
+            items = list(value)
+    else:
+        text = _clean_text(value)
+        if not text:
+            return ""
+        items = _parse_list_field(text) if (text.startswith("[") and text.endswith("]")) else re.split(r"[,;|]+", text)
+    tokens = []
+    seen = set()
+    for item in items:
+        tok = _clean_text(item).strip("[]").strip().upper()
+        if tok and tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return "; ".join(tokens)
 
 
 def _path_edge_indices(df):
@@ -1077,6 +1309,13 @@ def _generic_evidence_record(row, provenance_file=None):
         "path_hops": 1,
         "edge_index": 1,
         "edge_position": 1,
+        "evidence_origin": _clean_text(_row_first(row, ["evidence.origin", "evidence_origin"], "kg")) or "kg",
+        "evidence_url": _clean_text(_row_first(row, ["evidence.url", "evidence_url"], "")),
+        "pub_year": _normalize_pub_year(_row_first(row, ["evidence.pub_year", "pub_year"], "")),
+        "inferred_relation": _clean_text(_row_first(row, ["evidence.inferred_relation", "inferred_relation", "evidence_inferred_relation"], "")),
+        "evidence_polarity": _normalize_polarity_value(_row_first(row, ["evidence.polarity", "evidence_polarity", "polarity"], "")),
+        "cautions": _normalize_cautions(_row_first(row, ["cautions", "evidence.cautions"], "")),
+        "query_stage": _clean_text(_row_first(row, ["query.stage", "query_stage", "selected_stage", "stage"], "")),
     }
 
 
@@ -1132,6 +1371,13 @@ def normalize_evidence_df(df, provenance_file=None):
                 "path_hops": path_hops,
                 "edge_index": edge_idx,
                 "edge_position": position,
+                "evidence_origin": _clean_text(_row_first(row, ["evidence.origin", "evidence_origin"], "kg")) or "kg",
+                "evidence_url": _clean_text(_row_first(row, ["evidence.url", "evidence_url"], "")),
+                "pub_year": _normalize_pub_year(_row_first(row, ["evidence.pub_year", "pub_year"], "")),
+                "inferred_relation": _clean_text(_row_first(row, ["evidence.inferred_relation", "inferred_relation", "evidence_inferred_relation"], "")),
+                "evidence_polarity": _normalize_polarity_value(_row_first(row, ["evidence.polarity", "evidence_polarity", "polarity"], "")),
+                "cautions": _normalize_cautions(_row_first(row, ["cautions", "evidence.cautions"], "")),
+                "query_stage": _clean_text(_row_first(row, ["query.stage", "query_stage", "selected_stage", "stage"], "")),
             }
             records.append(rec)
 
@@ -1141,7 +1387,8 @@ def normalize_evidence_df(df, provenance_file=None):
             "source", "source_type", "source_id", "relation", "target", "target_type", "target_id",
             "confidence", "info_source", "info_source_count", "condition", "original_relation",
             "evidence_text", "provenance_file", "evidence_kind", "direction", "path_id", "path_hops",
-            "edge_index", "edge_position",
+            "edge_index", "edge_position", "evidence_origin", "evidence_url", "pub_year",
+            "inferred_relation", "evidence_polarity", "cautions", "query_stage",
         ])
     evidence["evidence_id"] = evidence.apply(_evidence_id, axis=1)
     columns = [
@@ -1166,6 +1413,13 @@ def normalize_evidence_df(df, provenance_file=None):
         "path_hops",
         "edge_index",
         "edge_position",
+        "evidence_origin",
+        "evidence_url",
+        "pub_year",
+        "inferred_relation",
+        "evidence_polarity",
+        "cautions",
+        "query_stage",
     ]
     columns = [col for col in columns if col in evidence.columns]
     return _ensure_edge_support_columns(evidence[columns])
@@ -1194,7 +1448,21 @@ def cmd_normalize(args):
         evidence = evidence[confidence.isna() | (confidence >= args.min_confidence)]
 
     if args.deduplicate:
-        dedup_cols = [c for c in ["source", "relation", "target", "info_source", "condition", "evidence_text"] if c in evidence.columns]
+        dedup_cols = [
+            c
+            for c in [
+                "source_id",
+                "source",
+                "relation",
+                "target_id",
+                "target",
+                "info_source",
+                "condition",
+                "evidence_text",
+                "evidence_polarity",
+            ]
+            if c in evidence.columns
+        ]
         evidence = evidence.drop_duplicates(subset=dedup_cols)
 
     if args.format == "jsonl":
@@ -1242,8 +1510,14 @@ def _target_rows(df, target):
 
 
 def _top_targets_from_evidence(evidence, top_n):
+    if "is_noise" in evidence.columns:
+        noise_mask = _coerce_bool_series(evidence["is_noise"])
+    else:
+        noise_mask = evidence.apply(is_noise_evidence_row, axis=1)
+    valid = evidence[~noise_mask]
+    pool = valid if not valid.empty else evidence
     counts = (
-        evidence.groupby("target", dropna=False)
+        pool.groupby("target", dropna=False)
         .agg(match_count=("source", lambda x: len(set(x.dropna().astype(str)))), evidence_count=("evidence_id", "count"))
         .sort_values(["match_count", "evidence_count"], ascending=False)
     )
@@ -1273,9 +1547,20 @@ def _value_counts_text(series, max_items=8):
 def _append_global_strength_summary(lines, evidence):
     strength_counts = evidence.get("evidence_strength", pd.Series(dtype=str)).dropna().astype(str).value_counts().to_dict()
     support_counts = evidence.get("edge_support_class", pd.Series(dtype=str)).dropna().astype(str).value_counts().to_dict()
-    review_count = int(evidence.get("manual_review_required", pd.Series(False, index=evidence.index)).astype(bool).sum())
-    co_mentioned_count = int(evidence.apply(_edge_is_co_mentioned, axis=1).sum())
-    if not strength_counts and not support_counts and not review_count and not co_mentioned_count:
+    review_count = (
+        int(_coerce_bool_series(evidence["manual_review_required"]).sum())
+        if "manual_review_required" in evidence.columns
+        else 0
+    )
+    noise_mask = (
+        _coerce_bool_series(evidence["is_noise"])
+        if "is_noise" in evidence.columns
+        else evidence.apply(is_noise_evidence_row, axis=1)
+    )
+    noise_count = int(noise_mask.sum())
+    valid = evidence[~noise_mask]
+    co_mentioned_count = int(valid.apply(_edge_is_co_mentioned, axis=1).sum())
+    if not strength_counts and not support_counts and not review_count and not co_mentioned_count and not noise_count:
         return
     lines.append("## Evidence strength summary")
     for name, count in strength_counts.items():
@@ -1284,6 +1569,8 @@ def _append_global_strength_summary(lines, evidence):
         lines.append("- Edge support classes: " + "; ".join(f"{k}={v}" for k, v in support_counts.items()))
     if review_count:
         lines.append(f"- Manual-review rows: {review_count}")
+    if noise_count:
+        lines.append(f"- Noise/retracted rows isolated: {noise_count}")
     if co_mentioned_count:
         lines.append(f"- Co-mentioned/text-mined rows: {co_mentioned_count}")
     lines.append("")
@@ -1317,18 +1604,34 @@ def cmd_explain(args):
         group = _target_rows(evidence, target)
         if group.empty:
             continue
-        sources = sorted(set(group.get("source", pd.Series(dtype=str)).dropna().astype(str)))
-        relations = sorted(set(group.get("relation", pd.Series(dtype=str)).dropna().astype(str)))
-        info_count = pd.to_numeric(group.get("info_source_count", pd.Series(dtype=float)), errors="coerce").sum()
-        confidence = pd.to_numeric(group.get("confidence", pd.Series(dtype=float)), errors="coerce").mean()
-        evidence_score = pd.to_numeric(group.get("evidence_score", pd.Series(dtype=float)), errors="coerce").mean()
+        noise_mask = (
+            _coerce_bool_series(group["is_noise"])
+            if "is_noise" in group.columns
+            else group.apply(is_noise_evidence_row, axis=1)
+        )
+        noise_count = int(noise_mask.sum())
+        valid_group = group[~noise_mask]
+        metric_group = valid_group if not valid_group.empty else group
+        sources = sorted(set(metric_group.get("source", pd.Series(dtype=str)).dropna().astype(str)))
+        relations = sorted(set(metric_group.get("relation", pd.Series(dtype=str)).dropna().astype(str)))
+        info_count = pd.to_numeric(metric_group.get("info_source_count", pd.Series(dtype=float)), errors="coerce").sum()
+        confidence = pd.to_numeric(metric_group.get("confidence", pd.Series(dtype=float)), errors="coerce").mean()
+        evidence_score = (
+            pd.to_numeric(valid_group.get("evidence_score", pd.Series(dtype=float)), errors="coerce").mean()
+            if not valid_group.empty
+            else 0.0
+        )
         strength_counts = group.get("evidence_strength", pd.Series(dtype=str)).dropna().astype(str).value_counts().to_dict()
-        review_count = int(group.get("manual_review_required", pd.Series(False, index=group.index)).astype(bool).sum())
-        co_mentioned_count = int(group.apply(_edge_is_co_mentioned, axis=1).sum())
+        review_count = (
+            int(_coerce_bool_series(group["manual_review_required"]).sum())
+            if "manual_review_required" in group.columns
+            else 0
+        )
+        co_mentioned_count = int(valid_group.apply(_edge_is_co_mentioned, axis=1).sum())
 
         lines.append(f"## {target}")
         lines.append(f"- Matched source entities: {len(sources)}")
-        lines.append(f"- Evidence rows: {len(group)}")
+        lines.append(f"- Evidence rows: {len(valid_group) if noise_count else len(group)}")
         if pd.notna(info_count):
             lines.append(f"- Information source count: {info_count:g}")
         if pd.notna(confidence):
@@ -1337,9 +1640,11 @@ def cmd_explain(args):
             lines.append(f"- Mean evidence score: {evidence_score:.3f}")
         if review_count:
             lines.append(f"- Manual-review rows: {review_count}")
+        if noise_count:
+            lines.append(f"- Noise/retracted rows isolated: {noise_count}")
         if co_mentioned_count:
             lines.append(f"- Co-mentioned/co-occurrence rows: {co_mentioned_count} (weak candidates, not direct support)")
-        if co_mentioned_count and co_mentioned_count == len(group):
+        if co_mentioned_count and co_mentioned_count == len(valid_group):
             lines.append("- Review required: this claim is supported only by co-mentioned/text-mined evidence. Do not state it as a confirmed mechanistic relation.")
         if strength_counts:
             lines.append("- Evidence strength: " + "; ".join(f"{k}={v}" for k, v in strength_counts.items()))
@@ -1392,14 +1697,14 @@ def cmd_explain(args):
                         details.append(f"{label}={value}")
                 lines.append(f"  - [{' ; '.join(details)}] {str(edge.get('evidence_text', ''))[:300]}")
                 note = edge.get("edge_review_note")
-                if _has_text(note) and (edge.get("manual_review_required") or _edge_is_co_mentioned(edge)):
+                if _has_text(note) and (_coerce_bool_value(edge.get("manual_review_required")) or _edge_is_co_mentioned(edge)):
                     lines.append(f"    Review note: {note}")
         lines.append("")
 
     _write_or_print("\n".join(lines), args.output)
 
 def _normalize_label(value):
-    text = "" if pd.isna(value) else str(value)
+    text = "" if pd.isna(value) else _greek_ascii(str(value))
     text = text.strip().casefold()
     text = re.sub(r"\s*\([^)]*\)", "", text)
     text = re.sub(r"[^a-z0-9]+", "", text)
@@ -1983,13 +2288,26 @@ def _bounded(value, default=0.0):
 NEGATIVE_EVIDENCE_PATTERNS = [
     r"\bno evidence\b",
     r"\bnot associated\b",
+    r"\bnot_associated\b",
+    r"\bnot_supported\b",
+    r"\bno_effect_or_association\b",
+    r"\bfailed_endpoint\b",
+    r"\black_of_efficacy\b",
+    r"\bpolarity\s*=\s*negative\b",
     r"\bnot related\b",
-    r"\black of association\b",
-    r"\black of evidence\b",
+    r"\bnot correlated\b",
+    r"\black of (?:association|evidence|efficacy|benefit)\b",
     r"\babsence of\b",
     r"\bfailed to\b",
     r"\bfails to\b",
+    r"\b(?:failed|did\s+not|does\s+not)\s+(?:meet|reach|achieve)\s+(?:its\s+|the\s+)?(?:primary\s+)?endpoint\b",
     r"\bnegative evidence\b",
+    r"\bretract(?:ed|ion)\b",
+    r"\bexpression_of_concern\b",
+    r"\btrial_(?:terminated|withdrawn|stopped|suspended)\b",
+    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect)\b",
+    r"\bdo(?:es)? not support (?:the )?(?:use|clinical use|efficacy)\b",
+    r"(?<![A-Za-z0-9_-])(?<!non )(?<!non_)(?<!no )(?<!not )(?<!without )antagonis(?:m|tic)\b",
 ]
 
 EFFECT_DIRECTION_PATTERNS = {
@@ -2012,16 +2330,37 @@ EFFECT_DIRECTION_PATTERNS = {
 
 
 def infer_polarity(row):
-    for col in ["evidence_polarity", "polarity", "directionality"]:
-        if col in row and pd.notna(row.get(col)):
-            text = str(row.get(col)).casefold()
-            if text in {"negative", "neg", "-1", "false", "contradict"}:
-                return "negative"
-            if text in {"positive", "pos", "1", "true", "support"}:
-                return "positive"
-    haystack = " ".join(str(row.get(col, "")) for col in ["relation", "evidence_text", "condition"]).casefold()
+    getter = row.get if hasattr(row, "get") else lambda k, d=None: getattr(row, k, d)
+    explicit_polarities = [
+        _normalize_polarity_value(getter(col))
+        for col in ["evidence.polarity", "evidence_polarity", "polarity", "directionality"]
+    ]
+    if "negative" in explicit_polarities:
+        return "negative"
+    if is_negative_polarity_row(row):
+        return "negative"
+    haystack_parts = [
+        _clean_scalar_or_list_text(getter(col))
+        for col in [
+            "relation",
+            "evidence_text",
+            "original_relation",
+            "condition",
+            "path.1.condition",
+            "path.3.condition",
+            "path.5.condition",
+        ]
+    ]
+    haystack_parts.extend(
+        _normalize_cautions(getter(col))
+        for col in ["cautions", "evidence.cautions"]
+    )
+    haystack = " ".join(part for part in haystack_parts if part).casefold()
+    haystack = re.sub(r"[ \t]+", " ", haystack)
     if any(re.search(pattern, haystack) for pattern in NEGATIVE_EVIDENCE_PATTERNS):
         return "negative"
+    if "positive" in explicit_polarities:
+        return "positive"
     return "positive"
 
 
@@ -2052,8 +2391,10 @@ def score_evidence_df(evidence):
     polarities = []
     effect_directions = []
     score_caps = []
+    noise_flags = []
 
     for _, row in evidence.iterrows():
+        noise_flag = _coerce_bool_value(row.get("is_noise")) if "is_noise" in row else is_noise_evidence_row(row)
         confidence = _bounded(_to_float(row.get("confidence"), 0.5), 0.5)
         info = _to_float(row.get("info_source_count"), 0.0) or 0.0
         info_score = math.log1p(max(info, 0.0)) / math.log1p(max_info)
@@ -2063,25 +2404,30 @@ def score_evidence_df(evidence):
         grounding_score = (source_grounding + target_grounding) / 2.0
         snippet = str(row.get("evidence_text", "")).strip()
         snippet_score = 1.0 if snippet and snippet.casefold() != "nan" else 0.7
-        polarity = infer_polarity(row)
-        effect_direction = infer_effect_direction(row)
-        raw_score = (
-            0.30 * confidence
-            + 0.25 * info_score
-            + 0.20 * relation_score
-            + 0.15 * grounding_score
-            + 0.10 * snippet_score
-        )
-        strength = str(row.get("evidence_strength", ""))
-        if strength.startswith("weak_co_mentioned") or _edge_is_co_mentioned(row):
-            cap = 0.35
-        elif strength in {"mapping_only", "not_biological_support"}:
-            cap = 0.25
-        elif strength.startswith("weak"):
-            cap = 0.50
+        if noise_flag:
+            polarity = "noise"
+            cap = 0.0
+            score = 0.0
         else:
-            cap = 1.0
-        score = min(raw_score, cap)
+            polarity = infer_polarity(row)
+            raw_score = (
+                0.30 * confidence
+                + 0.25 * info_score
+                + 0.20 * relation_score
+                + 0.15 * grounding_score
+                + 0.10 * snippet_score
+            )
+            strength = str(row.get("evidence_strength", ""))
+            if strength.startswith("weak_co_mentioned") or _edge_is_co_mentioned(row):
+                cap = 0.35
+            elif strength in {"mapping_only", "not_biological_support"}:
+                cap = 0.25
+            elif strength.startswith("weak"):
+                cap = 0.50
+            else:
+                cap = 1.0
+            score = min(raw_score, cap)
+        effect_direction = infer_effect_direction(row)
         confidence_scores.append(confidence)
         info_scores.append(info_score)
         relation_scores.append(relation_score)
@@ -2090,6 +2436,7 @@ def score_evidence_df(evidence):
         polarities.append(polarity)
         effect_directions.append(effect_direction)
         score_caps.append(cap)
+        noise_flags.append(bool(noise_flag))
         scores.append(round(score, 6))
 
     evidence["confidence_score"] = confidence_scores
@@ -2100,6 +2447,7 @@ def score_evidence_df(evidence):
     evidence["evidence_polarity"] = polarities
     evidence["effect_direction"] = effect_directions
     evidence["score_cap"] = score_caps
+    evidence["is_noise"] = noise_flags
     evidence["evidence_score"] = scores
     return evidence
 
@@ -2115,26 +2463,57 @@ def _aggregate_scored(scored, mode):
     else:
         raise ValueError(f"Unsupported aggregate mode: {mode}")
 
+    if scored.empty:
+        return pd.DataFrame(
+            columns=group_cols
+            + [
+                "evidence_count",
+                "noise_count",
+                "positive_count",
+                "negative_count",
+                "weak_or_review_count",
+                "co_mentioned_count",
+                "support_score",
+                "negative_score",
+                "net_support_score",
+                "mean_evidence_score",
+                "sources",
+                "relations",
+            ]
+        )
+
     rows = []
     for key, group in scored.groupby(group_cols, dropna=False):
         if not isinstance(key, tuple):
             key = (key,)
         row = dict(zip(group_cols, key))
-        positive = group[group["evidence_polarity"] == "positive"]
-        negative = group[group["evidence_polarity"] == "negative"]
-        weak_mask = group.get("manual_review_required", pd.Series(False, index=group.index)).astype(bool)
-        co_mask = group.apply(_edge_is_co_mentioned, axis=1)
-        row["evidence_count"] = len(group)
+        noise_mask = (
+            _coerce_bool_series(group["is_noise"])
+            if "is_noise" in group
+            else group.apply(is_noise_evidence_row, axis=1)
+        )
+        valid = group[~noise_mask]
+        positive = valid[valid["evidence_polarity"] == "positive"]
+        negative = valid[valid["evidence_polarity"] == "negative"]
+        weak_mask = (
+            _coerce_bool_series(valid["manual_review_required"])
+            if "manual_review_required" in valid
+            else pd.Series(False, index=valid.index, dtype=bool)
+        )
+        co_mask = valid.apply(_edge_is_co_mentioned, axis=1) if not valid.empty else pd.Series(dtype=bool)
+        row["evidence_count"] = len(valid)
+        row["noise_count"] = int(noise_mask.sum())
         row["positive_count"] = len(positive)
         row["negative_count"] = len(negative)
         row["weak_or_review_count"] = int(weak_mask.sum())
         row["co_mentioned_count"] = int(co_mask.sum())
-        row["support_score"] = positive["evidence_score"].sum()
-        row["negative_score"] = negative["evidence_score"].sum()
+        row["support_score"] = float(positive["evidence_score"].sum())
+        row["negative_score"] = float(negative["evidence_score"].sum())
         row["net_support_score"] = row["support_score"] - row["negative_score"]
-        row["mean_evidence_score"] = group["evidence_score"].mean()
-        row["sources"] = ", ".join(sorted(set(group["source"].dropna().astype(str)))[:25])
-        row["relations"] = ", ".join(sorted(set(group["relation"].dropna().astype(str)))[:25])
+        row["mean_evidence_score"] = float(valid["evidence_score"].mean()) if len(valid) else 0.0
+        source_pool = valid if not valid.empty else group
+        row["sources"] = ", ".join(sorted(set(source_pool["source"].dropna().astype(str)))[:25])
+        row["relations"] = ", ".join(sorted(set(source_pool["relation"].dropna().astype(str)))[:25])
         if "evidence_strength" in group:
             row["evidence_strengths"] = ", ".join(sorted(set(group["evidence_strength"].dropna().astype(str)))[:25])
         if "source_quality" in group:
@@ -2155,7 +2534,7 @@ def cmd_score(args):
 
 def cmd_conflicts(args):
     evidence = _load_evidence_units(args.input)
-    if "evidence_score" not in evidence.columns or "evidence_polarity" not in evidence.columns:
+    if "evidence_score" not in evidence.columns or "evidence_polarity" not in evidence.columns or "is_noise" not in evidence.columns:
         evidence = score_evidence_df(evidence)
 
     group_cols = ["target"] if args.by == "target" else ["source", "target"]
@@ -2166,8 +2545,14 @@ def cmd_conflicts(args):
     for key, group in evidence.groupby(group_cols, dropna=False):
         if not isinstance(key, tuple):
             key = (key,)
-        positive = group[group["evidence_polarity"] == "positive"]
-        negative = group[group["evidence_polarity"] == "negative"]
+        noise_mask = (
+            _coerce_bool_series(group["is_noise"])
+            if "is_noise" in group
+            else group.apply(is_noise_evidence_row, axis=1)
+        )
+        valid = group[~noise_mask]
+        positive = valid[valid["evidence_polarity"] == "positive"]
+        negative = valid[valid["evidence_polarity"] == "negative"]
         has_conflict = len(positive) > 0 and len(negative) > 0
         if args.negative_only and len(negative) == 0:
             continue
@@ -2176,10 +2561,11 @@ def cmd_conflicts(args):
         row = dict(zip(group_cols, key))
         row["positive_count"] = len(positive)
         row["negative_count"] = len(negative)
+        row["noise_count"] = int(noise_mask.sum())
         row["positive_score"] = positive["evidence_score"].sum() if "evidence_score" in positive else len(positive)
         row["negative_score"] = negative["evidence_score"].sum() if "evidence_score" in negative else len(negative)
         row["conflict_score"] = min(row["positive_score"], row["negative_score"])
-        row["relations"] = ", ".join(sorted(set(group["relation"].dropna().astype(str))))
+        row["relations"] = ", ".join(sorted(set(valid["relation"].dropna().astype(str))))
         snippets = negative["evidence_text"].dropna().astype(str).head(args.max_snippets)
         row["negative_examples"] = " | ".join([x[:200] for x in snippets if x and x.casefold() != "nan"])
         rows.append(row)
@@ -2211,15 +2597,20 @@ def _edge_score_lookup(evidence_path):
         evidence = score_evidence_df(evidence)
     lookup = {}
     for _, row in evidence.iterrows():
-        score = _to_float(row.get("evidence_score"), 0.5) or 0.5
+        score_val = _to_float(row.get("evidence_score"), None)
+        score = 0.5 if score_val is None else score_val
         relation = str(row.get("relation", ""))
-        for key in [
-            (_normalize_label(row.get("source")), _normalize_label(row.get("target")), relation),
-            (_normalize_label(row.get("target")), _normalize_label(row.get("source")), relation),
-            (_normalize_label(row.get("source")), _normalize_label(row.get("target")), ""),
-            (_normalize_label(row.get("target")), _normalize_label(row.get("source")), ""),
-        ]:
-            lookup[key] = max(score, lookup.get(key, 0.0))
+        src_keys = [k for k in {_normalize_label(row.get("source")), _normalize_label(row.get("source_id"))} if k]
+        tgt_keys = [k for k in {_normalize_label(row.get("target")), _normalize_label(row.get("target_id"))} if k]
+        for s_key in src_keys:
+            for t_key in tgt_keys:
+                for key in [
+                    (s_key, t_key, relation),
+                    (t_key, s_key, relation),
+                    (s_key, t_key, ""),
+                    (t_key, s_key, ""),
+                ]:
+                    lookup[key] = max(score, lookup.get(key, 0.0))
     return lookup
 
 

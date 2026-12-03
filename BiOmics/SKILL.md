@@ -1,6 +1,6 @@
 ---
 name: BiOmics
-description: "Use when bioinformatics interpretation needs biomedical knowledge-graph evidence: query BiOmics-KG relationships to ground omics analysis in KG-derived evidence, and compose query, ranking, enrichment, graph adaptation, embedding, plotting, and reasoning bricks for tasks such as cell type annotation, trajectory interpretation, proteomics/PTM-aware PPI analysis, enrichment, drug repositioning, evidence tracing, and knowledge-graph hypothesis generation. Trigger when the user asks to interpret omics data with a knowledge graph, query biomedical knowledge graph relationships, use brick/BiOmics, analyze proteome or post-translational-modification data with KG evidence, or design customizable brick workflows rather than a fixed pipeline."
+description: "Use when bioinformatics interpretation needs biomedical knowledge-graph evidence combined with automatic keyless real-time literature/clinical-trial supplementation (PubMed, ClinicalTrials.gov v2, Europe PMC, DDG/Bing): query BiOmics-KG relationships and 3-tier-aligned Web+KG fused subgraphs via brick qr, and compose query, ranking, enrichment, graph adaptation, embedding, plotting (including negative/conflict edge styling), and reasoning bricks for tasks such as cell type annotation, trajectory interpretation, proteomics/PTM-aware PPI analysis, enrichment, drug repositioning and clinical feasibility/conflict verification, evidence tracing, and knowledge-graph hypothesis generation. Trigger when the user asks to interpret omics data with a knowledge graph, query biomedical knowledge graph relationships, use brick/BiOmics, analyze proteome or post-translational-modification data with KG evidence, or design customizable brick workflows rather than a fixed pipeline."
 ---
 
 # BiOmics
@@ -69,20 +69,20 @@ Source extension is local and task-scoped by default. Do not commit, push, publi
 
 ## Entity Input Integrity
 
-Preserve KG entity literals exactly. For SNP/HGVS values or any entity name containing spaces, commas, colons, or parentheses, prefer `brick qr -i entities.txt` or `--target-file targets.txt` with exactly one entity per non-empty line. These file modes remove only surrounding whitespace and preserve internal punctuation. The CLI rejoins adjacent source/target words for compatibility, but quote a single positional entity in the shell, for example `brick qr "Diabetes Mellitus, Type 2" ...`. Do not use legacy comma-separated positional input when a literal entity name itself contains a comma. When using `--dry-run-plan`, execute the emitted `command_sh`; it is shell-quoted to preserve each entity as one argument.
+Preserve KG entity literals exactly. For SNP/HGVS values or any entity name containing spaces, commas, colons, or parentheses, prefer `brick qr -i entities.txt` or `--target-file targets.txt` with exactly one entity per non-empty line. These file modes remove only surrounding whitespace and preserve internal punctuation **and distinct casing** (both `_extract_entities_from_lines` and `_extract_entities_from_text` deduplicate exact-case, so explicit case variants in `-i` files are never collapsed). For `Chemical` and non-all-caps ordinary noun types (`Disease`, `Cell`, `Phenotype`, `Tissue`, `Process`, `Pathway`, `Function`), `brick qr` automatically probes capitalized/lowercase KG variants and merges case-equivalent entities in the fused output, while leaving `Gene`, `Protein`, `Mutation`, `Species`, all-caps symbols (`TP53`, `EGFR`), ontology IDs, rsIDs, and HGVS variants strictly untouched. The CLI rejoins adjacent source/target words for compatibility, but quote a single positional entity in the shell, for example `brick qr "Diabetes Mellitus, Type 2" ...`. Do not use legacy comma-separated positional input when a literal entity name itself contains a comma. When using `--dry-run-plan`, execute the emitted `command_sh`; it is shell-quoted to preserve each entity as one argument.
 
 ## Brick Map
 
 | Brick | Role | Use When |
 |---|---|---|
-| `brick qr` | Query BiOmics-KG relationships | Need raw entity-relation-entity evidence; use `--hops 2/3` only for optional multi-hop paths, up to `--hops 10` with `--shortest` for trajectory/shortest-path evidence |
-| `brick rk --rank` | Rank candidate targets | Need cell type, disease, chemical, pathway, or other target prioritization |
-| `brick rk --enrich` | Enrichment analysis | Need over-represented biological entities from a gene/entity set |
-| `brick ga data2nxg` | Convert tabular, AnnData, or PAGA data to graph | Need a graph artifact from omics or query data |
+| `brick qr` | Query BiOmics-KG relationships + 3-tier-aligned keyless WebSearch subgraph fusion | Need raw or Web-fused entity-relation-entity evidence (automatic sparse-KG supplementation via `--web-mode on-sparse` / `--web-supplement`, 3-tier entity alignment, `web_bridge` mechanism hops, `--web-sidecar` & `--web-raw-csv` audit outputs); use `--hops 2/3` only for optional multi-hop paths, up to `--hops 10` with `--shortest` for trajectory/shortest-path evidence |
+| `brick rk --rank` | Rank candidate targets | Need cell type, disease, chemical, pathway, or other target prioritization (automatically excludes `[RETRACTED]`/`[REAGENT_INDUCIBLE_SYSTEM]` noise, excludes `polarity=negative` rows from positive scoring, and summarizes negative counts in `negative_evidence_count`) |
+| `brick rk --enrich` | Enrichment analysis | Need over-represented biological entities from a gene/entity set (automatically excludes `web_supplement`/`web_bridge`/`WEB_ENTITY:*` and noise rows) |
+| `brick ga data2nxg` | Convert tabular, AnnData, or PAGA data to graph | Need a graph artifact from omics or query data (`MultiDiGraph`/`MultiGraph` by default, filtering noise, propagating `evidence.*` metadata, and tagging `polarity=negative` edges as red dashed conflict edges) |
 | `brick ga complete_result` | Merge an observed graph with KG query results | Need to annotate PAGA, trajectory, or other inferred graphs with KG evidence |
 | `brick ga convert/read/info` | Inspect and convert graphs | Need interoperability across `.graphml`, `.gml`, `.pkl`, `.gpickle`, `.json`, `.svg`, or `.pdf` |
-| `brick emb` | Embed omics plus KG associations with PCA/UMAP or GRACE | Need an integrated AnnData embedding for downstream exploration or graph-contrastive analysis |
-| `brick pl` | Visualize graph, enrichment, or TF regulons | Need static, interactive, radial, or TF network plots |
+| `brick emb` | Embed omics plus KG/fused associations with PCA/UMAP or GRACE | Need an integrated AnnData embedding (`UMAP_graph` or `GRACE_graph`); automatically excludes `[RETRACTED]`, `[REAGENT_INDUCIBLE_SYSTEM]`, and `polarity=negative` edges before graph construction |
+| `brick pl` | Visualize graph, enrichment, or TF regulons | Need static, interactive, radial, or TF network plots (renders `polarity=negative` conflict edges as red dashed lines with `"Conflict / Negative Evidence"` legend in static plots and red dashed tooltips in PyVis HTML) |
 | `brick reason expand-query` | Expand query terms before KG calls | Need aliases, acronyms, class members, motif variants, or target/relation hints |
 | `brick reason filter-co-mentioned` | Drop unsupported co-mentioned query rows | Need to review `path.*.original_relation` and remove weak co-occurrence-only hits before rank/explain |
 | `brick reason literature` | Inspect publications behind co-mentioned edges between two entities | Need the PMID → title/journal/date + source sentence for a specific entity pair |
@@ -247,6 +247,24 @@ Use when evaluating candidate drugs, diseases, cell types, or pathways against k
 brick reason compare -p predicted_drugs.csv -r known_drugs.csv -o validation.csv
 ```
 
+### Web+KG Fused Subgraph -> Rank -> Conflict Visualization -> Embed -> Reason
+
+Use when combining sparse KG snapshots with live literature/clinical trials and inspecting positive vs negative evidence.
+
+```bash
+brick qr "Doxycycline" -t "glioblastoma" --st Chemical --tt Disease --kg-policy auto \
+  --web-mode always --web-sidecar doxy.web.json --web-raw-csv doxy.web_raw.csv -o doxy_fused.csv
+brick rk -i doxy_fused.csv --rank -o doxy_ranked.csv
+brick ga data2nxg -i doxy_fused.csv -t df --directed -o doxy.graphml
+brick pl static -i doxy.graphml --layout spring -o doxy.png
+brick pl interact -i doxy.graphml -o doxy.html
+brick reason normalize -i doxy_fused.csv -o doxy_units.csv
+brick reason score -i doxy_units.csv --aggregate target -o doxy_scored.csv
+brick reason conflicts -i doxy_units.csv --by source-target -o doxy_conflicts.csv
+brick reason explain -e doxy_units.csv --hypotheses doxy_ranked.csv -o doxy_explain.md
+brick reason packet -i doxy_units.csv --expected-answer-type Disease --format json -o doxy_packet.json
+```
+
 ## Task Recipes
 
 Use these as starting shapes, not mandatory pipelines.
@@ -277,7 +295,7 @@ brick policy route \
   --kg-policy auto --command
 ```
 
-The policy output records `use_kg`, inferred `intent`, relation whitelist, edge-level `info_source` whitelist, `max_hops`, required edge fields, and the `co_mentioned` handling rule. Use `--kg-policy off` when KG evidence is not needed, `direct` for explicit user-supplied filters only, `source-scoped` to require source filtering, and `multihop` for limited 2/3-hop mechanism/path questions.
+The policy output records `use_kg`, inferred `intent`, relation whitelist, edge-level `info_source` whitelist, `max_hops`, required edge fields, and the `co_mentioned` handling rule. When `--st Chemical` or `--tt Chemical` is supplied without an explicit `--task` (especially `Chemical -> Disease/Phenotype`), `--kg-policy auto` prioritizes `drug_target_or_repositioning` so chemical/repositioning queries are never misrouted into disease-gene rules. Query filter normalization preserves distinct raw KG source casings (`IntAct`/`INTACT`, `DrugCentral`/`DRUGCENTRAL`, `ClinicalTrials`/`ClinicalTrails`/`CLINICALTRAILS`). Use `--kg-policy off` when KG evidence is not needed, `direct` for explicit user-supplied filters only, `source-scoped` to require source filtering, and `multihop` for limited 2/3-hop mechanism/path questions.
 
 `brick qr` accepts the same controls directly:
 
@@ -310,7 +328,7 @@ brick qr "TP53" --st Gene --tt Disease -r causally_related_to --info-source Clin
 High-signal routes:
 
 - Cell marker questions: `CellMarker`, `CellMarker_mm`, `PanglaoDB`, `CellTaxonomy`, then ontology sources such as `CL` and `CLO`.
-- Drug, treatment, adverse event, or pharmacology questions: `DrugBank`, `DrugCentral`, `IUPHAR`, `PHARMGKB`, `STITCH`, `REPODB`, `SIDER`, `ClinicalTrials` (legacy raw source may appear as `ClinicalTrails`).
+- Drug, treatment, adverse event, or pharmacology questions: `DrugBank`, `DrugCentral` (including uppercase `DRUGCENTRAL`), `IUPHAR`, `PHARMGKB`, `STITCH`, `REPODB`, `SIDER`, `ClinicalTrials` (including legacy `ClinicalTrails`, uppercase `CLINICALTRAILS`, and instance-suffixed `CLINICALTRAILS:*` / `CLINICALTRIALS:*`, all normalized case-insensitively to `curated_clinical`).
 - Disease, phenotype, GWAS, and variant questions: `ClinVar`, `ClinVar_gene`, `GWAS_Catalog` (legacy raw source may appear as `GWAS_cataog`), `OMIM`, `HPO_anno`, `HPO_g2p_anno`, `MONDO`, `DOID`, `ORPHANET`, `MEDGEN`.
 - Pathway and function questions: `GOA`, `GOA_mm`, `GO`, `KEGG_anno`, `KEGG_anno_mm`, `Reactome_anno`, `Reactome`, `SMPDB`, `METACYC`.
 - Protein interaction and complex questions: `StringDB`, `StingDB`, `StingDB_mm`, `BioGRID_hs`, `BioGRID_mm`, `IntAct`, `CORUM`, `SIGNOR`.
@@ -354,6 +372,29 @@ Use relaxed-to-specific retrieval:
 
 Low-yield questions should still perform a small KG probe, not skip KG. Empty KG results are not negative evidence. For list questions, KG should verify, normalize, or supplement candidates; `co_mentioned`-only candidates are weak evidence and normally should not enter the final answer.
 
+## Keyless WebSearch Supplement in `brick qr`
+
+Because frozen KG snapshots may miss newly published mechanisms, clinical trials, retractions, negative outcomes, or unindexed variants/entities, `brick qr` integrates a zero-API-key external supplement engine (`scripts/websupplement.py` + `scripts/entity_align.py` covering **PubMed E-utilities**, **ClinicalTrials.gov v2**, **Europe PMC**, **DuckDuckGo Lite**, and **Bing Web**) that aligns external findings into the KG subgraph by default:
+
+- **Default sparse gate (`--web-mode on-sparse`)**:
+  - When every queried entity already has `>= --web-min-kg-strong` (default `1`) strong curated KG relation matching the requested scope/target, web search is **skipped (`0.0s` overhead)**.
+  - When KG has 0 hits, only weak `co_mentioned` rows, or only broad `fallback_drop_target` rows missing the requested `-t` target, `brick qr` runs Stage A fast structured APIs (`pubmed` + `clinicaltrials` in parallel, with `europepmc` capped at `<= 4.5s` timeout and an automatic consecutive-timeout/HTTP-503 circuit breaker) and only invokes Stage B web scrapers (`ddg`/`bing`) if Stage A returns fewer than `--web-max-results` hits.
+- **3-tier entity alignment & intermediate mechanism bridge fusion (R1)**:
+  - **Tier 1 (Local KG index)**: Web targets and extracted intermediate mechanism entities are first matched against all `path.0/2/4/6...` nodes in the local KG subgraph using case/Greek/punctuation/morphology/MeSH-inversion normalization (`entity_align.collect_kg_node_index`).
+  - **Tier 2 (Batch KG API lookup)**: Remaining unmatched entities undergo a lightweight batched `/v1/cypher` (with `/v1/relation` fallback) lookup to inherit real KG `id`, canonical `name`, and `type`.
+  - **Tier 3 (Unified long-tail IDs & bridge edges)**: Unindexed entities receive a deterministic cross-source ID `WEB_ENTITY:<Type>:<slug>` (`entity_align.make_web_entity_id`), and extracted mechanism intermediates (`Gene`/`Pathway`/`Cell`/`Chemical`) are emitted as paired 1-hop `web_bridge` rows (`source -> M` and `M -> target`, `query.stage="web_bridge"`) alongside direct `web_supplement` rows, with provenance columns `evidence.origin` (`kg` | `web_literature` | `web_clinical_trial` | `web_general`), `path.1.info_source` (`WebSearch:*`), `evidence.url`, `evidence.pub_year`, `evidence.inferred_relation`, and `evidence.polarity`.
+  - Case-equivalent non-gene/non-protein nodes (e.g., `Niclosamide`/`niclosamide`, `Glioblastoma`/`glioblastoma`) are merged across the fused subgraph (`entity_align.merge_case_equivalent_nodes`) while preserving `Gene`/`Protein`/`Mutation`/`Species` casing and explicit `-i` distinct-case lines.
+- **Recommended switches & audit controls**:
+  - **Pass `--question "..."`** whenever you have extra context (e.g., partner drug or target pathway); `brick qr` extracts OR-joined scope terms so PubMed hits on the first round-trip.
+  - **Clinical feasibility, post-cutoff mechanisms, or conflict checks**: use `--web-mode always --web-sidecar <name>.web.json --web-raw-csv <name>.web_raw.csv`, then run `brick rk`, `brick ga`/`brick pl`, and `brick reason normalize/conflicts`.
+  - **Strict KG-only reproducibility**: disable external calls completely with `--no-web` (or `--web-mode off`, or `export BRICK_WEB_MODE=off`).
+  - **Batch & provider controls**: `--web-max-entities 5`, `--web-max-results 5`, `--web-min-kg-strong 1`, `--web-providers pubmed,clinicaltrials,europepmc,ddg,bing`, `--web-year-from 2023`, `--web-timeout 12`, `--web-proxy-mode auto|env|direct`.
+- **Noise exclusion vs negative polarity routing (R2 & R4.3)**:
+  - `websupplement.py` resolves inline abstract abbreviations (e.g., `Doxycycline (DXC)`), flags retractions/negations (`[RETRACTED]`, `[EXPRESSION_OF_CONCERN]`, `[TRIAL_TERMINATED]`/`[TRIAL_WITHDRAWN]`, `[NO_EFFECT_OR_ASSOCIATION]`, `[NOT_SUPPORTED]`, `[FAILED_ENDPOINT]`, `[ANTAGONISTIC]`, `evidence.polarity=negative`), and detects experimental inducible-expression tool papers via expanded `REAGENT_INDUCIBLE_RE` (`doxycycline/tetracycline/tamoxifen-regulated/-controlled/-dependent`, `rtTA`, `Tet-On/Off/R`, `Cre-ERT2`, and `doxycycline-induced <tool>` such as `shRNA|siRNA|RNAi|CRISPR|Cas9|knockdown|silencing|overexpression|transgene|promoter|vector|system`, while sparing genuine pharmacological effects such as `"doxycycline-induced apoptosis"`).
+  - **Noise rows (`[RETRACTED]` and `[REAGENT_INDUCIBLE_SYSTEM]`) are excluded by default** from the fused subgraph returned by `brick qr` (as well as `brick rk`, `brick ga`, and `brick emb`), while **all unfiltered records** remain preserved in `--web-sidecar` JSON (`cards`, `filtered_noise_cards`, `raw_web_rows`, `filtered_noise_count`) and `--web-raw-csv` for audit.
+  - **Real negative evidence (`polarity=negative`) is retained** in the fused subgraph and rendered by `brick ga` / `brick pl` as **red dashed conflict edges** (`color="red"`, `style="dashed"`, `dashes=True`, `conflict=True`, legend `"Conflict / Negative Evidence"`), while **excluded** from `brick rk --rank` positive scoring (summarized in `negative_evidence_count`) and `brick emb` embeddings, and surfaced in `brick reason conflicts` / capped at `E1` in `evidence_packet`.
+  - `brick rk --enrich` automatically excludes all non-`kg` (`web_supplement`/`web_bridge`/`WEB_ENTITY:*`) and noise rows so Neo4j-wide Fisher exact $p$-values remain exact.
+
 ## Evidence Packet Boundary
 
 Do not pass raw KG rows directly into final answer generation. Convert them into an evidence packet first:
@@ -372,9 +413,9 @@ Use `brick reason packet` or the `evidence_packet` module when a runner, agent, 
 
 Evidence tiers:
 
-- `E3 strong_curated`: curated/schema relation evidence that can become an answer candidate when answer type, scope, candidate anchor, and stage constraints match.
-- `E2 snippet_supported_weak`: `co_mentioned` or `mentioned` evidence whose `original_relation` snippet explicitly mentions the candidate/entity, question anchor or scope, and a relation cue without negation or contradiction. This is final-answer eligible only for factoid/list-style tasks and only under caps.
-- `E1 weak_trace`: ordinary `co_mentioned` or `mentioned` evidence. It can support explanation, tracing, or diagnostics but cannot create a final answer candidate.
+- `E3 strong_curated`: curated/schema relation evidence (`evidence.origin == "kg"`, aligned with `curated_clinical` reliability `1.0` for `ClinicalTrials`/`CLINICALTRAILS:*`/`DrugCentral`/`DRUGCENTRAL`/`REPODB`/`IUPHAR` and never promoted for `WebSearch:*` which stays capped at `0.40`/`0.22`) that can become an answer candidate when answer type, scope, candidate anchor, and stage constraints match and neither noise nor negative-polarity flags are present.
+- `E2 snippet_supported_weak`: `co_mentioned`, `mentioned`, or positive `WebSearch:*` evidence whose `original_relation` snippet explicitly mentions the candidate/entity, question anchor or scope, and a relation cue without negation, contradiction, `[RETRACTED]`, `[REAGENT_INDUCIBLE_SYSTEM]`, or `polarity=negative`. This is final-answer eligible only for factoid/list-style tasks and only under caps.
+- `E1 weak_trace`: ordinary `co_mentioned` or `mentioned` evidence, as well as any `[RETRACTED]`, `[REAGENT_INDUCIBLE_SYSTEM]`, or `polarity=negative` / negated row (`candidate_eligible=False`). It can support explanation, tracing, or conflict diagnostics but cannot create a final answer candidate.
 - `E0 drop/background`: `no_relation`, irrelevant rows, contradiction rows, or rows that fail answer-boundary checks.
 
 Default P2 policy:
@@ -557,10 +598,10 @@ brick agent check-plan -p wf_drug/agent_plan.json
 When the user asks "why", "is this credible", "what evidence supports it", or "compare with known results", use `brick reason` before writing conclusions.
 
 - `brick reason filter-co-mentioned` removes unsupported `co_mentioned` rows from raw `brick qr` CSVs by reviewing `path.*.original_relation` before rank/explain steps.
-- `brick reason normalize` converts brick query rows into canonical evidence units for model-like reasoning.
+- `brick reason normalize` converts brick query rows into canonical evidence units for model-like reasoning, preserving `evidence_origin`, `evidence_url`, `pub_year`, `inferred_relation`, `evidence_polarity`, `cautions`, and `query_stage`.
 - `brick reason ground` canonicalizes entity names/IDs using an optional lexicon CSV and fuzzy fallback.
-- `brick reason score` scores evidence using confidence, information-source count, relation priors, grounding quality, and snippet availability.
-- `brick reason conflicts` surfaces negative or contradictory evidence.
+- `brick reason score` scores evidence using confidence, information-source count, relation priors, grounding quality, and snippet availability, while isolating `[RETRACTED]`/`[REAGENT_INDUCIBLE_SYSTEM]` rows (`is_noise=True`, `evidence_score=0.0`, `noise_count`).
+- `brick reason conflicts` surfaces negative or contradictory evidence (`positive_count`, `negative_count`, `noise_count`, `conflict_score`) excluding noise rows from positive/negative tallies.
 - `brick reason evidence` summarizes matched sources, relations, confidence-like fields, and snippets from `brick qr` CSVs.
 - `brick reason hypotheses` converts ranked/enriched outputs into reviewable hypothesis tables.
 - `brick reason explain` creates an interpretability report from evidence units plus optional ranked/enriched hypotheses.
@@ -660,6 +701,7 @@ RUN_BRICK_API_TESTS=1 pytest tests/test_live_api_schema.py
 
 ```bash
 brick qr --help
+brick qr "DrugA" -t "DiseaseB" --st Chemical --tt Disease --kg-policy auto --web-mode always --web-sidecar web.json --web-raw-csv web_raw.csv -o merged.csv
 brick rk --help
 brick ga --help
 brick emb --help
