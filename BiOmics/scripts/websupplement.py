@@ -127,13 +127,19 @@ POSITIVE_CUE_RE = re.compile(
 NEGATIVE_OR_CAUTION_PATTERNS: List[Tuple[str, str]] = [
     (r"\bretract(?:ed|ion)\b", "RETRACTED"),
     (r"\bexpression\s+of\s+concern\b", "EXPRESSION_OF_CONCERN"),
-    (r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:benefit|advantage|association|efficacy|effect|difference|improvement)\b", "NO_EFFECT_OR_ASSOCIATION"),
-    (r"\bdo(?:es)?\s+not\s+support\s+(?:the\s+)?(?:use|clinical\s+use|efficacy)\b", "NOT_SUPPORTED"),
-    (r"\bnot\s+(?:significantly\s+)?(?:associated|related|correlated|effective)\b", "NOT_ASSOCIATED"),
-    (r"\bfailed\s+to\s+(?:show|demonstrate|improve|inhibit|achieve|reach|extend)\b", "FAILED_ENDPOINT"),
-    (r"\black(?:ed|s)?\s+of\s+(?:efficacy|association|activity|benefit)\b", "LACK_OF_EFFICACY"),
+    (r"\bno\s+(?:statistically\s+)?(?:significant\s+)?(?:survival\s+)?(?:benefit|advantage|association|efficacy|effect|difference|improvement|reduction|activity)\b", "NO_EFFECT_OR_ASSOCIATION"),
+    (r"\bshowed\s+no\s+(?:statistically\s+)?(?:significant\s+)?(?:improvement|benefit|efficacy|advantage|difference|effect|reduction|activity)\b", "NO_EFFECT_OR_ASSOCIATION"),
+    (r"\bdo(?:es)?\s+not\s+support\s+(?:[a-z]+ing\b|(?:the\s+)?(?:use|clinical\s+use|routine\s+use|efficacy|utilization|administration|treatment))\b", "NOT_SUPPORTED"),
+    (r"\bnot\s+(?:statistically\s+)?(?:significantly\s+)?(?:associated|related|correlated|effective|beneficial)\b", "NOT_ASSOCIATED"),
+    (r"\bfailed\s+to\s+(?:show|demonstrate|improve|inhibit|achieve|reach|extend|prolong|meet|reduce)\b", "FAILED_ENDPOINT"),
+    (r"\b(?:was|were|is|are)\s+not\s+shown\s+to\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|inhibit|benefit|prevent|increase|decrease)\b", "FAILED_ENDPOINT"),
+    (r"\bdid\s+not\s+(?:statistically\s+)?(?:significantly\s+)?(?:improve|prolong|extend|reduce|benefit|prevent|achieve|meet|reach|demonstrate|show|shorten)\b", "FAILED_ENDPOINT"),
+    (r"\bdid\s+not\s+result\s+in\s+(?:a\s+)?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b", "FAILED_ENDPOINT"),
+    (r"\b(?:associated\s+with|resulted\s+in|caused)\s+(?:poorer|worse|worsened|worsening|inferior)\s+(?:[a-z-]+\s+){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b", "FAILED_ENDPOINT"),
+    (r"\black(?:ed|s)?\s+of\s+(?:efficacy|association|activity|benefit|improvement)\b", "LACK_OF_EFFICACY"),
+    (r"\bunfavorable\s+risk[- ]benefit\b", "LACK_OF_EFFICACY"),
     (r"\bantagonis(?:m|tic)\b", "ANTAGONISTIC"),
-    (r"\b(?:trial|study)\s+(?:was\s+)?(?:terminated|withdrawn|halted|stopped\s+early)\b", "TRIAL_STOPPED"),
+    (r"\b(?:trials?|studies|study)\b[^.;]{0,90}\b(?:was|were)\s+(?:terminated|withdrawn|halted|stopped(?:\s+early)?|discontinued\s+early)\b|\b(?:trial|study)\s+(?:terminated|withdrawn|halted|stopped\s+early)\b", "TRIAL_STOPPED"),
 ]
 
 _REAGENT_PHARM_BLOCK = (
@@ -144,15 +150,134 @@ _REAGENT_PREP_BLOCK = r"(?:in|of|by|with|to|from|after|during|via|through|agains
 _REAGENT_TOOL_TERMS = (
     r"(?:shrna|sirna|rnai|crispr|cas9|knockdown|silencing|overexpress(?:ion|ing)|"
     r"expression|transgene|promoter|vector|system|recombination|deletion|"
-    r"excision|depletion|reporter)"
+    r"excision|depletion|reporter|switch|knock-?in|knock-?out)"
 )
 REAGENT_INDUCIBLE_RE = re.compile(
     rf"\b(?:doxycycline|tetracycline|tamoxifen)[-\s]+(?:inducible|regulated|controlled|dependent|responsive|activatable)\b"
-    rf"|\btet-?(?:on|off|r)\b|\brtta(?:[0-9][A-Za-z0-9]*)?\b|\bcre-?ert?2?\b"
+    rf"|\btet-?(?:on|off|r)\b|\brtta(?:[0-9][A-Za-z0-9]*)?\b|(?:\b|[A-Za-z0-9])cre-?ert2?\b|\bcre-?er\b|\bcre\s*/\s*loxp?\b"
+    rf"|\b[a-z][a-z0-9]{{1,8}}(?:iko|cko)\b"
+    rf"|\binducible\s+['\"]?(?:allelic\s+)?switch['\"]?\b"
+    rf"|\badministered\s+(?:corn\s+oil\s+or\s+)?(?:doxycycline|tetracycline|tamoxifen)\s+to\s+induce\b"
     rf"|\b(?:doxycycline|tetracycline|tamoxifen)[-\s]+induced\s+"
     rf"(?!{_REAGENT_PHARM_BLOCK}\b)"
     rf"(?:(?!{_REAGENT_PHARM_BLOCK}\b|{_REAGENT_PREP_BLOCK}\b)[A-Za-z0-9_./+-]+\s+){{0,3}}"
     rf"{_REAGENT_TOOL_TERMS}\b",
+    flags=re.I,
+)
+
+DOMAIN_ENTITY_SYNONYMS: Dict[str, Tuple[str, ...]] = {
+    "non alcoholic steatohepatitis": (
+        "nonalcoholic steatohepatitis",
+        "metabolic dysfunction-associated steatohepatitis",
+        "nash",
+        "mash",
+    ),
+    "nonalcoholic steatohepatitis": (
+        "non-alcoholic steatohepatitis",
+        "metabolic dysfunction-associated steatohepatitis",
+        "nash",
+        "mash",
+    ),
+    "metabolic dysfunction associated steatohepatitis": (
+        "non-alcoholic steatohepatitis",
+        "nonalcoholic steatohepatitis",
+        "mash",
+        "nash",
+    ),
+    "non small cell lung cancer": ("non-small-cell lung cancer", "nsclc"),
+    "triple negative breast cancer": ("tnbc",),
+    "pancreatic adenocarcinoma": ("pancreatic ductal adenocarcinoma", "pancreatic cancer", "pdac"),
+    "pancreatic cancer": ("pancreatic adenocarcinoma", "pancreatic ductal adenocarcinoma", "pdac"),
+    "glioblastoma": ("glioblastoma multiforme", "gbm"),
+    "chronic obstructive pulmonary disease": ("copd",),
+    "diabetes mellitus type 2": ("type 2 diabetes", "type 2 diabetes mellitus", "t2dm", "t2d"),
+    "type 2 diabetes mellitus": ("type 2 diabetes", "diabetes mellitus, type 2", "t2dm", "t2d"),
+    "diabetes mellitus": ("diabetes",),
+    "alzheimer disease": ("alzheimer's disease", "alzheimers disease"),
+    "myocardial infarction": ("acute myocardial infarction", "ami"),
+    "dimethyl sulfoxide": ("dmso",),
+    "carbon tetrachloride": ("ccl4",),
+    "ccl4": ("carbon tetrachloride",),
+    "lipopolysaccharide": ("lps",),
+    "dextran sulfate sodium": ("dss",),
+    "streptozotocin": ("stz",),
+    "sotorasib": ("amg 510", "amg510"),
+    "zongertinib": ("bi 1810631",),
+    "suzetrigine": ("vx-548", "vx548"),
+    "ivonescimab": ("ak112", "ak-112"),
+    "resmetirom": ("mgl-3196",),
+    "slc30a8": ("znt8", "zinc transporter 8"),
+    "erbb2": ("her2", "her-2"),
+    "cd274": ("pd-l1", "pdl1"),
+    "pdcd1": ("pd-1", "pd1"),
+    "scn10a": ("nav1.8", "na v 1.8"),
+}
+
+COMMON_ENGLISH_GENE_HOMONYMS = {
+    "IMPACT", "REST", "CAT", "MARS", "WARS", "CARS", "BAD", "BID", "CAD",
+    "MAX", "JUN", "MET", "KIT", "RET", "SRC", "YES", "REL", "SON", "ICE",
+    "AGE", "ACHE", "ACE", "APP", "COMP", "PROC", "SET", "WAS", "RAN",
+    "GEM", "GC", "CS", "FH", "PC", "SI", "TG", "TF", "CP", "C3", "F2",
+}
+
+NON_GENE_ACRONYM_EXPANSION_WORDS = {
+    "test", "assessment", "score", "scores", "scale", "questionnaire", "survey",
+    "inventory", "index", "tomography", "scan", "trial", "study", "cohort",
+    "registry", "therapy", "treatment", "clinic", "clinical", "committee",
+    "consortium", "catheter", "ablation", "hospital", "criteria", "guideline",
+    "experience", "experiences", "childhood", "adverse", "syndrome", "disease",
+    "disorder", "equivalent", "equivalents", "task", "exercise", "acid", "acids",
+    "lysophosphatidic", "branch", "artery", "atheromatous", "dilatation",
+    "history", "trauma", "abuse", "exposure", "institute", "estimator", "richness",
+}
+
+MOLECULAR_ACRONYM_EXPANSION_WORDS = {
+    "catalase", "protein", "gene", "factor", "receptor", "kinase", "enzyme",
+    "transferase", "transporter", "synthase", "dehydrogenase", "oxidase",
+    "reductase", "phosphatase", "channel", "antigen", "silencing", "transcription",
+}
+
+DISEASE_MODEL_CHEMICALS = {
+    "streptozotocin", "stz", "alloxan", "mptp", "6-hydroxydopamine", "6-ohda",
+    "dextran sulfate sodium", "dss", "trinitrobenzenesulfonic acid", "tnbs", "bleomycin",
+    "carbon tetrachloride", "ccl4", "thioacetamide", "monocrotaline",
+    "pilocarpine", "kainic acid", "cuprizone", "imiquimod", "ovalbumin",
+    "lipopolysaccharide", "lps", "endotoxin",
+}
+
+IATROGENIC_TOXICITY_TARGETS = {
+    "agranulocytosis", "myocarditis", "pneumonitis", "hepatotoxicity",
+    "nephrotoxicity", "cardiotoxicity", "neurotoxicity", "ototoxicity",
+    "parkinsonism", "tardive dyskinesia", "stevens-johnson syndrome",
+    "toxic epidermal necrolysis", "rhabdomyolysis", "torsades de pointes",
+    "phocomelia", "congenital limb deformities",
+}
+
+LAB_VEHICLE_OR_SELECTION_REAGENTS = {
+    "dimethyl sulfoxide", "dmso", "puromycin", "hygromycin", "hygromycin b",
+    "blasticidin", "geneticin", "g418", "polybrene", "lipofectamine", "matrigel",
+}
+
+BROAD_MESH_SUBSTANCE_CLASS_RE = re.compile(
+    r"\b(?:"
+    r"agents?|inhibitors?|antibodies|immunoglobulins|modulators?|agonists?|antagonists?|"
+    r"biomarkers?|antigens?|receptors?|factors?|proteins?|peptides|enzymes|kinases|"
+    r"proteomes?|phosphoproteins?|ribonucleoproteins?|lipoproteins?|apolipoproteins?|"
+    r"glycoproteins?|metalloproteins?|selenoproteins?|flavoproteins?|nucleoproteins?|"
+    r"inflammasomes?|proteasomes?|ribosomes?|exosomes?|gasdermins?|"
+    r"adipokines?|cytokines?|chemokines?|interleukins?|interferons?|"
+    r"lysophospholipids?|phospholipids?|sphingolipids?|glycolipids?|"
+    r"carriers?|media|buffers?|solvents?|indicators?|reagents?|dyes?|stains?|"
+    r"benzamides|benzimidazoles|carbamates|phthalazines|piperazines|indazoles|"
+    r"androstenes|acrylamides|sulfonylureas|thiazolidinediones|meglitinides|"
+    r"heterocyclic\s+compounds|antineoplastic|analgesics|antibiotics|antiviral|"
+    r"hypoglycemic|glucocorticoids|lipids|steroids|placebos?|vitamins"
+    r")\b",
+    flags=re.I,
+)
+
+SPECIFIC_MESH_PROTEIN_RE = re.compile(
+    r"^([A-Za-z0-9-]+?)\s+(?:protein|proteins)(?:\s*,\s*(?:human|mouse|rat))?$",
     flags=re.I,
 )
 
@@ -177,6 +302,11 @@ GENERIC_MESH_BLACKLIST = {
     "rna, messenger", "proteins", "neoplasm proteins", "transcription factors", "water",
     "molecular sequence data", "mutation", "polymorphism, single nucleotide", "time factors",
     "retrospective studies", "prospective studies", "clinical trials as topic",
+    "disease models, animal", "genetic predisposition to disease", "disease outbreaks",
+    "disease progression", "disease-free survival", "tumor microenvironment",
+    "neoplasm metastasis", "neoplasm recurrence, local", "neoplasm invasiveness",
+    "antigens, neoplasm", "biomarkers, tumor", "genes, neoplasm",
+    "dna, neoplasm", "rna, neoplasm", "proteins, neoplasm",
 }
 
 DISEASE_KEYWORDS_RE = re.compile(
@@ -199,7 +329,7 @@ CELL_KEYWORDS_RE = re.compile(
     r"natural\s+killer|nk|cd4\+?\s*t|cd8\+?\s*t|regulatory\s+t|helper\s+t|t|b|mast|plasma|"
     r"myeloid|stromal|immune|goblet|paneth|kupffer|schwann|glial|endothelial|epithelial|"
     r"mesothelial|neuroendocrine|basal|luminal|parietal|granulosa|sertoli|leydig|germ|"
-    r"granule|pyramidal|purkinje|photoreceptor|retinal|trophoblast|syncytiotrophoblast)\s+cells?|"
+    r"granule|pyramidal|purkinje|photoreceptor|retinal|trophoblast|syncytiotrophoblast)\s+cells?(?![-\s]+surface\b)|"
     r"(?:(?:tumor-associated|alveolar|peritoneal|hepatic|splenic|m1|m2)\s+)?macrophages?|"
     r"myeloid-derived\s+suppressor\s+cells?|"
     r"(?:cancer-associated\s+)?fibroblasts?|"
@@ -264,7 +394,7 @@ _PATHWAY_GENERIC_PREFIXES = {
     "physiological", "pathological", "downstream", "upstream", "dependent", "independent",
     "mediated", "associated", "related", "induced", "regulated", "targeted", "activated",
     "inhibited", "suppressed", "signaling", "signal", "single", "dual", "this", "that",
-    "these", "those", "such", "target", "disease",
+    "these", "those", "such", "target", "disease", "additional", "distinct", "shared", "parallel", "redundant",
 }
 _PATHWAY_DISEASE_TAIL_RE = re.compile(
     r"\b(?:cancer|carcinoma|adenocarcinoma|sarcoma|lymphoma|leukemia|melanoma|"
@@ -274,8 +404,36 @@ _PATHWAY_DISEASE_TAIL_RE = re.compile(
 )
 
 
+def _strip_outer_punct(text: str) -> str:
+    """Strip outer punctuation and unwrap only fully enclosing or dangling brackets."""
+    s = _clean_ws(text).strip(" ,;:.")
+    pairs = {"(": ")", "[": "]", "{": "}"}
+    closing_to_open = {")": "(", "]": "[", "}": "{"}
+    while len(s) >= 2 and s[0] in pairs and s[-1] == pairs[s[0]]:
+        open_ch, close_ch = s[0], s[-1]
+        depth = 0
+        wraps_all = True
+        for idx, ch in enumerate(s):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0 and idx < len(s) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all and depth == 0:
+            s = s[1:-1].strip(" ,;:.")
+        else:
+            break
+    while s and s[0] in pairs and s.count(s[0]) > s.count(pairs[s[0]]):
+        s = s[1:].strip(" ,;:.")
+    while s and s[-1] in closing_to_open and s.count(s[-1]) > s.count(closing_to_open[s[-1]]):
+        s = s[:-1].strip(" ,;:.")
+    return s
+
+
 def _is_valid_cell_phrase(raw_phrase: str) -> bool:
-    clean = _clean_ws(raw_phrase).strip(" ,;:.()[]{}")
+    clean = _strip_outer_punct(raw_phrase)
     if not clean or len(clean) < 4:
         return False
     low = clean.casefold()
@@ -296,7 +454,7 @@ def _sanitize_pathway_phrase(
     source: str = "",
     target: Optional[str] = None,
 ) -> Optional[str]:
-    clean = _clean_ws(raw_phrase).strip(" ,;:.()[]{}")
+    clean = _strip_outer_punct(raw_phrase)
     if not clean or len(clean) < 3:
         return None
     while True:
@@ -466,29 +624,33 @@ def _entity_matches_text(entity: str, text: str) -> bool:
     hay = _clean_ws(text).casefold()
     if not ent or not hay:
         return False
-    if ent.casefold() in hay:
+
+    def _bounded_hit(needle: str, target_hay: str) -> bool:
+        n = needle.strip()
+        if not n:
+            return False
+        # Build whitespace/hyphen/apostrophe-tolerant regex with alphanumeric boundaries
+        tokens = [re.escape(tok) for tok in re.split(r"[\s\-_/,'’]+", n) if tok]
+        if not tokens:
+            return False
+        sep = r"[\s\-_/,'’]*" if len(tokens) > 1 else ""
+        pat = rf"(?<![a-z0-9]){sep.join(tokens) if sep else tokens[0]}(?![a-z0-9])"
+        return bool(re.search(pat, target_hay, flags=re.I))
+
+    if _bounded_hit(ent.casefold(), hay):
         return True
-    # Match Greek/hyphen normalized forms (e.g. HIF-1α <-> HIF-1alpha <-> HIF1A)
-    norm_ent = (
-        ent.casefold()
-        .replace("α", "alpha")
-        .replace("β", "beta")
-        .replace("γ", "gamma")
-        .replace("δ", "delta")
-        .replace("κ", "kappa")
-    )
-    norm_hay = (
-        hay.replace("α", "alpha")
-        .replace("β", "beta")
-        .replace("γ", "gamma")
-        .replace("δ", "delta")
-        .replace("κ", "kappa")
-    )
-    if norm_ent in norm_hay:
+
+    # Match Greek/hyphen normalized forms (e.g. HIF-1α <-> HIF-1alpha <-> HIF1alpha)
+    norm_ent = entity_align._greek_ascii(ent).casefold()
+    norm_hay = entity_align._greek_ascii(hay).casefold()
+    if _bounded_hit(norm_ent, norm_hay):
         return True
-    compact_ent = re.sub(r"[^a-z0-9]+", "", norm_ent)
-    compact_hay = re.sub(r"[^a-z0-9]+", "", norm_hay)
-    return len(compact_ent) >= 4 and compact_ent in compact_hay
+
+    # Also check MeSH comma-inverted variants ("Carcinoma, Pancreatic" <-> "pancreatic carcinoma")
+    for variant in entity_align.entity_match_variants(ent):
+        if " " in variant and _bounded_hit(variant, norm_hay):
+            return True
+    return False
 
 
 def select_entities_for_web_supplement(
@@ -660,12 +822,399 @@ def _entity_or_alias_matches(entity: str, aliases: Sequence[str], text: str) -> 
     return False
 
 
+def _entity_synonyms_for_grounding(entity: str) -> List[str]:
+    ent = _clean_ws(entity)
+    if not ent:
+        return []
+    out: List[str] = [ent]
+    seen: set[str] = {ent.casefold()}
+    norm_key = entity_align.normalize_entity_key(ent)
+    for syn in DOMAIN_ENTITY_SYNONYMS.get(norm_key, ()):
+        if syn.casefold() not in seen:
+            seen.add(syn.casefold())
+            out.append(syn)
+    for var in entity_align.entity_match_variants(ent):
+        if " " in var and var.casefold() not in seen:
+            seen.add(var.casefold())
+            out.append(var)
+            for syn in DOMAIN_ENTITY_SYNONYMS.get(var, ()):
+                if syn.casefold() not in seen:
+                    seen.add(syn.casefold())
+                    out.append(syn)
+    return out
+
+
+_AA3_MAP = {
+    "A": "Ala", "C": "Cys", "D": "Asp", "E": "Glu", "F": "Phe",
+    "G": "Gly", "H": "His", "I": "Ile", "K": "Lys", "L": "Leu",
+    "M": "Met", "N": "Asn", "P": "Pro", "Q": "Gln", "R": "Arg",
+    "S": "Ser", "T": "Thr", "V": "Val", "W": "Trp", "Y": "Tyr",
+    "*": "Ter",
+}
+
+
+def _verify_mutation_tokens_in_text(entity: str, entity_type: Optional[str], text: str) -> bool:
+    ent = _clean_ws(entity)
+    ctype = entity_align.canonicalize_entity_type(entity_type) if entity_type else ""
+    rs_tokens = re.findall(r"\brs\d+\b", ent, flags=re.I)
+    aa_sub_tokens = re.findall(r"\b([A-Z])(\d{2,5})([A-Z*])\b", ent)
+    hgvs_tokens = re.findall(r"\b[cgmnpr]\.[0-9A-Za-z_*+>-]{3,}\b", ent, flags=re.I)
+    if ctype != "Mutation" and not (rs_tokens or aa_sub_tokens or hgvs_tokens):
+        return True
+    if not text:
+        return False
+    for rs in rs_tokens:
+        if not re.search(rf"\b{re.escape(rs)}\b", text, flags=re.I):
+            return False
+    for hg in hgvs_tokens:
+        if not re.search(rf"(?<![A-Za-z0-9]){re.escape(hg)}(?![A-Za-z0-9])", text, flags=re.I):
+            return False
+    for ref_aa, pos, alt_aa in aa_sub_tokens:
+        short_tok = f"{ref_aa}{pos}{alt_aa}"
+        hit = bool(re.search(rf"\b(?:p\.)?{re.escape(short_tok)}\b", text, flags=re.I))
+        if not hit and ref_aa in _AA3_MAP and alt_aa in _AA3_MAP:
+            long_tok = f"{_AA3_MAP[ref_aa]}{pos}{_AA3_MAP[alt_aa]}"
+            hit = bool(re.search(rf"\b(?:p\.)?{re.escape(long_tok)}\b", text, flags=re.I))
+        if not hit:
+            return False
+    # If a gene symbol prefix precedes the variant (e.g. "BRAF V600E"), require the gene too
+    parts = ent.split()
+    if len(parts) >= 2 and re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{1,10}", parts[0]) and not parts[0].lower().startswith("rs"):
+        if not _entity_matches_text(parts[0], text):
+            return False
+    return True
+
+
+def _verify_gene_homonym_disambiguated(
+    entity: str,
+    entity_type: Optional[str],
+    full_text: str,
+    rec: Mapping[str, Any],
+) -> bool:
+    ctype = entity_align.canonicalize_entity_type(entity_type) if entity_type else ""
+    if ctype not in {"Gene", "Protein"}:
+        return True
+    sym = _clean_ws(entity)
+    if not re.fullmatch(r"[A-Za-z]{2,6}", sym):
+        return True
+    sym_upper = sym.upper()
+    needs_strict = sym_upper in COMMON_ENGLISH_GENE_HOMONYMS or (sym == sym_upper and len(sym) <= 5)
+    if not needs_strict:
+        return True
+
+    # Check structured protein/gene entries in MeSH / ChemicalList first
+    for item_list in (rec.get("chemicals") or [], rec.get("mesh_terms") or []):
+        for item in item_list:
+            iname = str(item[0] if isinstance(item, (list, tuple)) else item)
+            if re.search(
+                rf"\b{re.escape(sym_upper)}\s+(?:protein|proteins|gene|kinase|receptor|transferase|enzyme)\b",
+                iname,
+                flags=re.I,
+            ) or (sym_upper == "CAT" and re.search(r"\bcatalase\b", iname, flags=re.I)):
+                return True
+
+    # Strip uppercase structured abstract section headers ("IMPACT:", "REST:", "BACKGROUND:")
+    cleaned_body = re.sub(r"\b[A-Z]{3,16}\s*:", " ", full_text)
+    rodent_title_ok = (
+        sym_upper not in COMMON_ENGLISH_GENE_HOMONYMS
+        and len(sym_upper) >= 4
+        and bool(re.search(rf"\b{re.escape(sym_upper[0] + sym_upper[1:].lower())}\b", cleaned_body))
+    )
+    if not re.search(rf"\b{re.escape(sym_upper)}\b", cleaned_body) and not rodent_title_ok:
+        return False
+
+    specific_gene_cue = bool(
+        re.search(
+            rf"\b{re.escape(sym_upper)}\s+(?:gene|genes|mRNA|protein|proteins|kinase|receptor|enzyme|polymorphisms?|genotypes?|alleles?|promoters?|expression|variants?|mutations?|knockout|knockdown|overexpression)\b"
+            rf"|\b(?:expression|knockdown|knockout|silencing|mutation|mutations|polymorphisms?|variants?)\s+of\s+(?:the\s+)?{re.escape(sym_upper)}\b",
+            cleaned_body,
+            flags=re.I,
+        )
+        or (sym_upper == "CAT" and re.search(r"\bcatalase\b", cleaned_body, flags=re.I))
+        or (sym_upper == "ACE" and re.search(r"\bangiotensin[- ]converting\s+enzyme\b", cleaned_body, flags=re.I))
+        or (sym_upper == "LPA" and re.search(r"\blipoprotein\s*\(\s*a\s*\)|\bapolipoprotein\s*\(\s*a\s*\)", cleaned_body, flags=re.I))
+        or (sym_upper == "WAS" and re.search(r"\bWASp\b|\bwiskott[- ]aldrich\s+syndrome\s+protein\b", cleaned_body))
+    )
+
+    # Inspect inline parenthetical expansions like "COPD Assessment Test (CAT)" or "Adverse childhood experiences (ACEs)"
+    bad_expansion = False
+    good_expansion = False
+    for m in re.finditer(rf"([A-Za-z][A-Za-z0-9 ,/'-]{{4,85}})\(\s*{re.escape(sym_upper)}s?\s*\)", cleaned_body):
+        phrase_words = {w.casefold() for w in re.findall(r"[A-Za-z]+", m.group(1))[-7:]}
+        if phrase_words & MOLECULAR_ACRONYM_EXPANSION_WORDS:
+            good_expansion = True
+        elif phrase_words & NON_GENE_ACRONYM_EXPANSION_WORDS:
+            bad_expansion = True
+    if bad_expansion and not good_expansion and not specific_gene_cue:
+        return False
+
+    if not specific_gene_cue:
+        if re.search(rf"\b{re.escape(sym_upper)}s\b", cleaned_body):
+            return False
+        if re.search(
+            rf"\b{re.escape(sym_upper)}\s+(?:scores?|questionnaires?|tests?|scales?|scans?|history|exposure|boys|patients|cases|cohort|index|indices)\b"
+            rf"|\bdiagnosis\s+of\s+{re.escape(sym_upper)}\b",
+            cleaned_body,
+            flags=re.I,
+        ):
+            return False
+        if sym_upper == "ACE" and re.search(r"\bchao-?1\b|\brichness\s*\([^)]*\bACE\b", cleaned_body, flags=re.I):
+            return False
+        if sym_upper == "LPA" and re.search(r"\binjection\s+of\s+LPA\b|\blysophosphatidic\s+acid\b", cleaned_body, flags=re.I):
+            return False
+    return True
+
+
+def _verify_entity_grounded_in_record(
+    entity: Optional[str],
+    entity_type: Optional[str],
+    rec: Mapping[str, Any],
+    *,
+    role: str = "any",
+) -> bool:
+    ent = _clean_ws(entity)
+    if not ent:
+        return True
+
+    ctype = entity_align.canonicalize_entity_type(entity_type) if entity_type else ""
+    title = _clean_ws(rec.get("title", ""))
+    abstract = _clean_ws(rec.get("abstract", ""))
+    snip = _clean_ws(rec.get("snippet_hint", ""))
+    struct_parts: List[str] = []
+    ct_primary_parts: List[str] = [title] if title else []
+    if str(rec.get("provider", "")) == "ClinicalTrials":
+        for cond in rec.get("conditions") or []:
+            struct_parts.append(_clean_ws(cond))
+        ct_intrs = rec.get("drug_interventions") if "drug_interventions" in rec else rec.get("interventions")
+        for intr in ct_intrs or []:
+            ic = _clean_ws(intr)
+            if ic.casefold() not in {"antibiotics", "chemotherapy", "placebo", "drug", "medication"} or ic.casefold() == ent.casefold():
+                struct_parts.append(ic)
+                ct_primary_parts.append(ic)
+
+    prose_text = ". ".join(x for x in (title, abstract, snip) if x)
+    # Require prose (title/abstract/snippet) grounding for literature & general web records so invisible
+    # full-text Methods footnote tags in PubMed <ChemicalList>/<MeshHeadingList> cannot fabricate edges.
+    full_haystack = ". ".join(x for x in [prose_text] + struct_parts if x)
+
+    # Guard against solvate salt false-positives (e.g. "Trametinib Dimethyl Sulfoxide" when querying "Dimethyl sulfoxide")
+    if ent.casefold() in {"dimethyl sulfoxide", "dmso"}:
+        full_haystack = re.sub(r"\b[A-Za-z0-9-]{4,}\s+dimethyl\s+sulfoxide\b", " ", full_haystack, flags=re.I)
+        prose_text = re.sub(r"\b[A-Za-z0-9-]{4,}\s+dimethyl\s+sulfoxide\b", " ", prose_text, flags=re.I)
+
+    # Guard against capitalized institutional/registry affiliation names falsely grounding a Disease/Phenotype
+    # (e.g. "Immunology, Asthma, and Allergy Research Institute registry" when the paper never studies asthma).
+    if ctype in {"Disease", "Phenotype"}:
+        inst_re = re.compile(
+            r"\b(?:[A-Z][A-Za-z&'-]+(?:,\s*(?:and\s+)?|\s+(?:and|of|for)\s+|\s+)){1,7}"
+            r"(?:Research\s+Institute|Institute|Hospital|Medical\s+Center|Center|Centre|University|Foundation|Society|Academy|Association|Department|Division|Ministry)"
+            r"(?:\s+registry)?\b"
+        )
+        full_haystack = inst_re.sub(" ", full_haystack)
+
+    if not _verify_mutation_tokens_in_text(ent, entity_type, full_haystack):
+        return False
+    if not _verify_gene_homonym_disambiguated(ent, entity_type, prose_text, rec):
+        return False
+
+    synonyms = _entity_synonyms_for_grounding(ent)
+    aliases: List[str] = []
+    for syn in synonyms:
+        for ab in _extract_inline_abbreviations(prose_text, syn):
+            if ab not in aliases:
+                aliases.append(ab)
+
+    # For ClinicalTrials records when querying a Chemical source, require the queried chemical
+    # (or its domain synonym) to appear in the trial title or interventions—never merely as an
+    # animal-model or background footnote inside briefSummary.
+    if role == "source" and str(rec.get("provider", "")) == "ClinicalTrials" and ctype == "Chemical":
+        ct_primary_haystack = ". ".join(x for x in ct_primary_parts if x)
+        if not any(_entity_or_alias_matches(syn, [], ct_primary_haystack) for syn in synonyms):
+            return False
+
+    return any(_entity_or_alias_matches(syn, aliases, full_haystack) for syn in synonyms)
+
+
+def _detect_special_cautions(
+    full_text: str,
+    *,
+    source: str,
+    target: Optional[str],
+    source_type: Optional[str],
+    target_type: Optional[str],
+    src_aliases: Sequence[str],
+    tgt_aliases: Sequence[str],
+) -> Tuple[List[str], bool]:
+    """Detect disease-inducing animal models, adverse toxicity inversion, and lab reagent/vehicle usage."""
+    extra_cautions: List[str] = []
+    extra_reagent = False
+    st_canon = entity_align.canonicalize_entity_type(source_type) if source_type else ""
+    tt_canon = entity_align.canonicalize_entity_type(target_type) if target_type else ""
+    src_low = _clean_ws(source).casefold()
+    tgt_low = _clean_ws(target).casefold() if target else ""
+    low_text = full_text.casefold()
+
+    # 1. Inducible knock-in / knock-out / Cre-loxP mouse switch triggered by tamoxifen/doxycycline/tetracycline
+    if src_low in {"tamoxifen", "4-hydroxytamoxifen", "doxycycline", "tetracycline"}:
+        if re.search(
+            r"\b(?:knock-?in|knock-?out|allelic\s+switch|inducible\s+['\"]?switch['\"]?|flox(?:ed)?|cre-?er(?:t2?)?|cre\s*/\s*loxp?|[a-z][a-z0-9]{1,8}(?:iko|cko))\b",
+            low_text,
+        ) and re.search(
+            rf"\b{re.escape(src_low)}\s+(?:administration|injection|treatment|induction|chow|diet|gavage)\b|\bafter\s+{re.escape(src_low)}\b",
+            low_text,
+        ):
+            extra_reagent = True
+
+    # 2. Lab vehicle / lentiviral selection / 3D matrix reagents & endogenous "<reagent>-sensitive aminopeptidase" collision
+    if st_canon in {"", "Chemical"} and src_low in LAB_VEHICLE_OR_SELECTION_REAGENTS:
+        no_clinical_repurpose = not re.search(
+            rf"\b(?:clinical\s+trial|phase\s+[123i]+|repurpos\w*\s+{re.escape(src_low)}|therapeutic\s+efficacy\s+of\s+{re.escape(src_low)})\b",
+            low_text,
+        )
+        if re.search(rf"\b{re.escape(src_low)}[-\s]+sensitive\s+aminopeptidase\b", low_text):
+            extra_cautions.append("EXPERIMENTAL_REAGENT_OR_VEHICLE")
+        elif src_low == "matrigel" and no_clinical_repurpose:
+            extra_cautions.append("EXPERIMENTAL_REAGENT_OR_VEHICLE")
+        elif re.search(
+            r"\b(?:lentivir\w*|retrovir\w*|shrna|sirna|crispr|cas9|knock-?out|knock-?down|"
+            r"genetic\s+(?:silencing|disruption)|puromycin\s+incorporation|stably\s+overexpress\w*|"
+            r"transfect\w*|transduc\w*|vehicle\s+control|0\.1%\s*dmso|disaggregating\s+agent|"
+            r"dmso\s+addition|culture\s+media|microraman|spheroid\w*|organoid\w*|"
+            r"suspension\s+cultures?|culture\s+system|3d\s+culture|transwell|boyden|"
+            r"basement\s+membrane|extracellular\s+matrix)\b",
+            low_text,
+        ) and no_clinical_repurpose:
+            extra_cautions.append("EXPERIMENTAL_REAGENT_OR_VEHICLE")
+
+    # 3. Concomitant bacterial abscess / antimicrobial MIC / analytical sensor interference on non-infectious tumor/neuro target
+    if st_canon in {"", "Chemical"} and tgt_low and re.search(
+        r"\b(?:cancer|carcinoma|adenocarcinoma|glioblastoma|glioma|sarcoma|lymphoma|leukemia|melanoma|alzheimer|parkinson)\b",
+        tgt_low,
+    ):
+        if src_low in {"amoxicillin", "ampicillin", "penicillin", "piperacillin", "ceftriaxone", "meropenem", "vancomycin", "clindamycin"}:
+            if re.search(
+                r"\b(?:brain\s+abscess|cerebral\s+abscess|actinomycosis|listeria|propionibacterium|"
+                r"minimum\s+inhibitory\s+concentration|antimicrobial\s+susceptibility|post-?surgery\s+.*?abscess|"
+                r"photoelectrochemical|multi-electrode|sensing\s+platform|detection\s+limit)\b",
+                low_text,
+            ):
+                extra_cautions.append("EXPERIMENTAL_REAGENT_OR_VEHICLE")
+
+    # 4. Experimental animal disease-inducing model chemical (e.g. Streptozotocin/CCl4/Bleomycin/LPS/MPTP/DSS models)
+    if st_canon in {"", "Chemical"}:
+        src_syns = _entity_synonyms_for_grounding(source)
+        src_terms = list(dict.fromkeys(
+            [re.escape(s.casefold()) for s in src_syns if len(s) >= 2]
+            + [re.escape(a.casefold()) for a in src_aliases if len(a) >= 2]
+        )) or [re.escape(src_low)]
+        src_pat = "(?:" + "|".join(src_terms) + ")"
+        is_model_chem = any(s.casefold() in DISEASE_MODEL_CHEMICALS for s in src_syns) or src_low in DISEASE_MODEL_CHEMICALS
+        if is_model_chem or re.search(
+            rf"\b{src_pat}[-\s]+induced\s+(?:[a-z0-9-]+\s+){{0,2}}(?:diabetic|diabetes|hyperglycemia|parkinson\w*|colitis|fibrosis|injury|sepsis|endotoxemia|epilepsy|asthma|arthritis)\s+(?:models?|mice|rats|dogs|animals|rodents)\b",
+            low_text,
+        ):
+            if src_low in {"lipopolysaccharide", "lps", "endotoxin"} and re.search(
+                r"\b(?:sepsis|septic\s+shock|endotoxemia)\b",
+                low_text,
+            ):
+                extra_cautions.append("DISEASE_INDUCING_MODEL")
+            elif re.search(
+                rf"\b(?:{src_pat}(?:\s*\([a-z0-9-]+\))?(?:\s+and\s+cecal\s+ligation\s+and\s+puncture)?[-\s]+induced\s+(?:[a-z0-9-]+\s+){{0,3}}(?:diabetic|diabetes|hyperglycemia|parkinson\w*|colitis|fibrosis|injury|sepsis|endotoxemia|epilepsy|asthma|arthritis|demyelination)|"
+                rf"induc(?:e|ed|ing|tion)\s+of\s+(?:[a-z0-9-]+\s+){{0,3}}(?:diabetes|hyperglycemia|colitis|fibrosis|parkinson\w*|sepsis|injury).*?\b(?:using|with|by)\b.*?{src_pat}|"
+                rf"(?:diabetes|hyperglycemia|colitis|fibrosis|parkinson\w*|sepsis|injury)\s+(?:(?:was|were)\s+)?induced\s+(?:[^.;]{{0,45}}\b)?(?:using|with|by)\s+{src_pat}|"
+                rf"{src_pat}\b[^.;]{{0,40}}\bto\s+induce\s+(?:[a-z0-9-]+\s+){{0,3}}(?:diabetes|hyperglycemia|colitis|fibrosis|parkinson\w*|sepsis|injury)|"
+                rf"model\s+of\s+(?:[a-z0-9-]+\s+){{0,3}}(?:diabetes|colitis|fibrosis|parkinson\w*|sepsis).*?{src_pat}|"
+                rf"(?:the\s+)?{src_pat}\s+(?:animal\s+|mouse\s+|rat\s+|rodent\s+)?models?\b|"
+                rf"(?:mice|rats|animals|rodents)\s+were\s+(?:treated|injected|challenged|administered)\s+with\s+(?:[^.;]{{0,45}}\b)?{src_pat}\b|"
+                rf"{src_pat}[-\s]+(?:treated|injected|challenged)\s+(?:diabetic\s+|fibrotic\s+|septic\s+|colitic\s+)?(?:mice|rats|animals|rodents)\b|"
+                rf"(?:mouse|rat|rodent|animal)\s+models?\s+of\s+(?:[a-z0-9-]+\s+){{0,2}}(?:fibrosis|colitis|diabetes|parkinson\w*|sepsis)\b|"
+                rf"{src_pat}\s+(?:is|are)\s+(?:an\s+\w+\s+that\s+produces\s+.*?|widely\s+used\s+to\s+(?:induce|produce)))",
+                low_text,
+            ):
+                extra_cautions.append("DISEASE_INDUCING_MODEL")
+
+    # 5. Drug-induced adverse event / toxicity / increased disease risk (polarity -> negative)
+    if st_canon in {"", "Chemical"} and tt_canon in {"", "Disease", "Phenotype"} and tgt_low and "DISEASE_INDUCING_MODEL" not in extra_cautions:
+        src_syns = _entity_synonyms_for_grounding(source)
+        src_terms = list(dict.fromkeys(
+            [re.escape(s.casefold()) for s in src_syns if len(s) >= 2]
+            + [re.escape(a.casefold()) for a in src_aliases if len(a) >= 2]
+        )) or [re.escape(src_low)]
+        tgt_syns = _entity_synonyms_for_grounding(target or "")
+        tgt_terms = list(dict.fromkeys(
+            [re.escape(t.casefold()) for t in tgt_syns if len(t) >= 3]
+            + [re.escape(a.casefold()) for a in tgt_aliases if len(a) >= 2]
+        ))
+        src_pat = "(?:" + "|".join(src_terms) + ")"
+        tgt_pat = "(?:" + "|".join(tgt_terms) + ")" if tgt_terms else re.escape(tgt_low)
+        therapeutic_indication_cue = bool(
+            re.search(
+                rf"\b(?:first-line\s+|second-line\s+|neoadjuvant\s+|adjuvant\s+)?treatment\s+(?:of|for)\s+(?:[^.;]{{0,90}})?\b{tgt_pat}\b"
+                rf"|\b{src_pat}\s+(?:plus|added\s+to|combined\s+with|versus|with)\s+[^.;]{{0,70}}\bin\s+(?:previously\s+(?:treated|untreated)\s+)?(?:patients\s+with\s+)?(?:[^.;]{{0,70}})?\b{tgt_pat}\b(?!\s+events?\b)"
+                rf"|\b{src_pat}\s+in\s+(?:previously\s+(?:treated|untreated)\s+)?(?:patients\s+with\s+|adults\s+with\s+|persons\s+with\s+)?[a-z0-9 ,/-]{{0,70}}\b{tgt_pat}\b(?!\s+events?\b)"
+                rf"|\befficacy\s+and\s+safety\s+of\s+{src_pat}\b[^.;]{{0,120}}\b{tgt_pat}\b",
+                low_text,
+            )
+        )
+        protective_cue = therapeutic_indication_cue or bool(
+            re.search(
+                rf"\b(?:attenuat\w*|prevent\w*|protect\w*|ameliorat\w*|improv\w*|alleviat\w*|reliev\w*|reduc\w*\s+risk|lower\w*\s+risk)\b[^.;]{{0,80}}\b{tgt_pat}\b"
+                rf"|\b(?:apoptosis|ferroptosis|cytotoxicity)\s+(?:suppress\w*|inhibit\w*)\s+{tgt_pat}\b"
+                rf"|\bsignificantly\s+reduc\w*\s+{tgt_pat}\s+(?:tumor\s+)?growth\b",
+                low_text,
+            )
+            and not re.search(r"\b(?:pharmacovigilance|vigibase|case\s+report|ror\s*=)\b", low_text)
+        )
+        if not protective_cue:
+            adverse_adj = r"(?:(?:acute|severe|fulminant|fatal|chronic|autoimmune|immune-mediated|immune|reversible|new-onset|life-threatening|clinical|subclinical|symptomatic)\s+){0,2}"
+            adverse_hit = bool(
+                re.search(rf"\b(?:{src_pat}|drug|antipsychotic|neuroleptic|medication)[-\s]+(?:induced|associated|related|triggered)\s+{adverse_adj}{tgt_pat}\b", low_text)
+                or re.search(rf"\b{tgt_pat}\s+(?:by\s+{src_pat}|exacerbation\s+associated\s+with\s+{src_pat})\b", low_text)
+                or re.search(rf"\b{tgt_pat}\b[^.;]{{0,90}}\bafter\s+(?:a\s+)?(?:single\s+)?(?:administration|dose|infusion|initiation)\s+of\s+{src_pat}\b", low_text)
+                or re.search(rf"\b(?:developed|diagnosed\s+with|onset\s+of|fatal)\s+{adverse_adj}{tgt_pat}\b[^.]*\bafter\s+(?:a\s+single\s+administration\s+of\s+|receiving\s+|treatment\s+with\s+)?{src_pat}\b", low_text)
+                or re.search(rf"\bafter\s+(?:a\s+single\s+administration\s+of\s+|receiving\s+)?{src_pat}\b[^.]*\b(?:developed|onset\s+of|fatal)\s+{adverse_adj}{tgt_pat}\b", low_text)
+                or re.search(rf"\b(?:known\s+|adverse\s+|extrapyramidal\s+)?side\s+effects?\s+of\s+{src_pat}\b", low_text)
+                or (
+                    re.search(
+                        r"\b(?:immune-related\s+adverse\s+events?|iraes?|(?:treatment|drug)[-\s]+related\s+(?:adverse\s+events?|deaths?|toxicit\w*)|"
+                        r"adverse\s+drug\s+(?:events?|reactions?)|(?:known\s+)?safety\s+issues?|"
+                        r"pharmacovigilance|vigibase|disproportionality\s+analysis|cardio-?vascular\s+(?:toxicity|safety|risk|events?)|"
+                        r"cardiotoxicity|hepatotoxicity|nephrotoxicity|black\s+box\s+warning)\b",
+                        low_text,
+                    )
+                    and re.search(rf"\b{tgt_pat}\b", low_text)
+                )
+                or re.search(
+                    rf"\b(?:associated\s+with\s+(?:a\s+|an\s+|the\s+)?)?(?:increased|higher|highest|high|elevated|greater|excess)\s+"
+                    rf"(?:incidence\s+of\s+|rates?\s+of\s+)?(?:risk\s+of\s+)?(?:reporting\s+|developing\s+|incident\s+)?{tgt_pat}\b",
+                    low_text,
+                )
+                or re.search(rf"\bincidence\s+of\s+{tgt_pat}\s+was\s+(?:lower\b[^.]*\bthan\s+[^.]*\b{src_pat}|higher\b[^.]*\b{src_pat})\b", low_text)
+                or re.search(rf"\brisk\s+of\s+(?:reporting\s+|developing\s+|incident\s+)?(?:dementia|{tgt_pat})\s+(?:for|with|on|in\s+patients|hospitalization)\b", low_text)
+                or (
+                    tgt_low in IATROGENIC_TOXICITY_TARGETS
+                    and (
+                        len(low_text.strip()) < 80
+                        or bool(re.search(r"\b(?:safety|adverse|side\s+effects?|extrapyramidal|toxicity|monitoring|discontinu\w*|stopped|withdrawn)\b", low_text))
+                    )
+                )
+            )
+            if adverse_hit:
+                extra_cautions.append("ADVERSE_OR_TOXICITY")
+
+    return extra_cautions, extra_reagent
+
+
 def _analyze_text_evidence(
     title: str,
     body: str,
     *,
     source: str,
     target: Optional[str] = None,
+    source_type: Optional[str] = None,
+    target_type: Optional[str] = None,
+    origin: str = "",
+    has_results: bool = False,
     scope_terms: Optional[Sequence[str]] = None,
     pub_types: Optional[Sequence[str]] = None,
     trial_status: str = "",
@@ -680,6 +1229,14 @@ def _analyze_text_evidence(
 
     src_aliases = _extract_inline_abbreviations(full_text, source)
     tgt_aliases = _extract_inline_abbreviations(full_text, target) if target else []
+    src_syns = _entity_synonyms_for_grounding(source)
+    tgt_syns = _entity_synonyms_for_grounding(target) if target else []
+
+    def _matches_src(txt: str) -> bool:
+        return any(_entity_or_alias_matches(s, src_aliases, txt) for s in src_syns)
+
+    def _matches_tgt(txt: str) -> bool:
+        return bool(target) and any(_entity_or_alias_matches(t, tgt_aliases, txt) for t in tgt_syns)
 
     best_sentence = clean_title or full_text[:320]
     best_score = -1.0
@@ -688,8 +1245,8 @@ def _analyze_text_evidence(
 
     for idx, sent in enumerate(sentences):
         score = 0.0
-        src_hit = _entity_or_alias_matches(source, src_aliases, sent)
-        tgt_hit = _entity_or_alias_matches(target, tgt_aliases, sent) if target else False
+        src_hit = _matches_src(sent)
+        tgt_hit = _matches_tgt(sent)
         if src_hit:
             score += 3.0
         if tgt_hit:
@@ -724,8 +1281,22 @@ def _analyze_text_evidence(
     if status_upper in {"TERMINATED", "WITHDRAWN", "SUSPENDED"}:
         cautions.append(f"TRIAL_{status_upper}")
 
-    # Detect inducible experimental tool-reagent usage (e.g., Tet-On / doxycycline-inducible cell line)
+    # Detect inducible experimental tool-reagent usage, animal disease models, vehicles, and adverse toxicity
     reagent_only = bool(REAGENT_INDUCIBLE_RE.search(full_text))
+    special_cautions, extra_reagent = _detect_special_cautions(
+        full_text,
+        source=source,
+        target=target,
+        source_type=source_type,
+        target_type=target_type,
+        src_aliases=src_aliases,
+        tgt_aliases=tgt_aliases,
+    )
+    if extra_reagent:
+        reagent_only = True
+    for sc in special_cautions:
+        if sc not in cautions:
+            cautions.append(sc)
 
     # Surface the strongest negative/caution conclusion sentence from the abstract even if the title won tie-break
     if negative_sentences:
@@ -750,13 +1321,35 @@ def _analyze_text_evidence(
             cautions.append(label)
 
     inferred_relation = "co_mentioned"
-    for pat, rel_name in RELATION_INFERENCE_RULES:
-        if re.search(pat, inspect_window, flags=re.I):
-            inferred_relation = rel_name
-            break
+    if "ADVERSE_OR_TOXICITY" in cautions:
+        inferred_relation = "causally_related_to"
+    else:
+        src_bound_sents = [s for s in [clean_title, best_sentence] if s and _matches_src(s)]
+        rel_window = " ".join(src_bound_sents)
+        if rel_window:
+            for pat, rel_name in RELATION_INFERENCE_RULES:
+                if re.search(pat, rel_window, flags=re.I):
+                    inferred_relation = rel_name
+                    break
+
+    # ClinicalTrials protocol registrations without posted negative/terminated flags are unverified trial protocols
+    is_protocol_only = False
+    if origin == "web_clinical_trial" and not cautions and not has_results:
+        cautions.append("TRIAL_PROTOCOL_ONLY")
+        is_protocol_only = True
+    elif origin == "web_clinical_trial" and not cautions and has_results:
+        # Even when hasResults=True, briefSummary only holds pre-trial protocol hypotheses unless outcome text is fetched
+        cautions.append("TRIAL_PROTOCOL_ONLY")
+        is_protocol_only = True
 
     has_cue = bool(POSITIVE_CUE_RE.search(inspect_window)) or inferred_relation != "co_mentioned"
-    polarity = "negative" if cautions else "positive"
+    neg_or_noise_cautions = [c for c in cautions if c != "TRIAL_PROTOCOL_ONLY"]
+    if neg_or_noise_cautions:
+        polarity = "negative"
+    elif is_protocol_only:
+        polarity = "neutral"
+    else:
+        polarity = "positive"
 
     return {
         "snippet": best_sentence,
@@ -765,8 +1358,8 @@ def _analyze_text_evidence(
         "polarity": polarity,
         "cautions": cautions,
         "reagent_only": reagent_only,
-        "source_in_snippet": _entity_or_alias_matches(source, src_aliases, inspect_window),
-        "target_in_snippet": _entity_or_alias_matches(target, tgt_aliases, inspect_window) if target else False,
+        "source_in_snippet": _matches_src(inspect_window),
+        "target_in_snippet": _matches_tgt(inspect_window),
     }
 
 
@@ -781,6 +1374,91 @@ def _normalize_mesh_term(term: str) -> str:
     return cleaned
 
 
+_NON_DRUG_INTERVENTION_RE = re.compile(
+    r"^(?:placebo\b|vehicle\b|saline\b|normal\s+saline\b|sham\b|control\b|"
+    r"standard\s+of\s+care\b|best\s+supportive\s+care\b|usual\s+care\b|active\s+comparator\b|"
+    r"no\s+intervention\b|no\s+treatment\b|observation\b|watchful\s+waiting\b|"
+    r"cohort\b|group\s+[a-z0-9ivx]+\b|arm\s+[a-z0-9ivx]+\b|"
+    r"biopsy\b|biospecimen\b|blood\s+(?:draw|sample|collection)\b|"
+    r"questionnaire\b|survey\b|counseling\b|dietary\b|exercise\b)|"
+    r"\b(?:campaign|procedure|surgery|resection|radiotherapy|radiation\s+therapy|"
+    r"diagnostic\s+test|questionnaire|placebo|culture\s+media|hydrogels?)\b",
+    flags=re.I,
+)
+
+_NON_CHEM_SUBSTANCE_RE = re.compile(
+    r"\b(?:"
+    r"compounds?|transporters?|channels?|phosphatases?|transferases?|synthases?|"
+    r"dehydrogenases?|oxidases?|reductases?|proteases?|polymerases?|nucleases?|"
+    r"dismutases?|autoantibodies|autoantigens?|[a-z]{4,}ases?|"
+    r"catalase|chromatin|histones?|dna|rna|mrna|sirna|shrna|mirna|"
+    r"glucose|water|oxygen|sodium\s+chloride"
+    r")\b",
+    flags=re.I,
+)
+
+
+def _clean_structured_substance_name(raw_name: str) -> str:
+    s = _clean_ws(raw_name)
+    if not s:
+        return ""
+    s = re.sub(
+        r"^(?:drug|biological|procedure|device|behavioral|genetic|radiation|dietary\s+supplement|combination\s+product|diagnostic\s+test|other)\s*:\s*",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+    if "(" in s and ")" not in s:
+        s = s.split("(", 1)[0].strip()
+    if ")" in s and "(" not in s:
+        s = s.split(")", 1)[0].strip()
+    s = re.sub(
+        r"\(\s*\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|ml|iu|units?|mmol|%)\b[^)]*\)",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+    s = re.sub(
+        r"\s+\d+(?:\.\d+)?\s*(?:mg|mcg|ug|g|ml|iu|units?|mmol)(?:/m2|/m\^2|/kg|/day|/d|/wk)?\b.*$",
+        "",
+        s,
+        flags=re.I,
+    ).strip()
+    s = re.sub(r"\s+oral\s+(?:tablet|capsule|solution|suspension)s?$", "", s, flags=re.I).strip()
+    return _strip_outer_punct(s)
+
+
+def _classify_structured_substance(raw_name: str) -> Tuple[str, Optional[str]]:
+    clean = _clean_structured_substance_name(raw_name)
+    if not clean or len(clean) < 2 or len(clean) > 85:
+        return clean, None
+    if clean.casefold() in GENERIC_MESH_BLACKLIST:
+        return clean, None
+    prot_m = SPECIFIC_MESH_PROTEIN_RE.match(clean)
+    if prot_m:
+        sym = prot_m.group(1).strip(" -")
+        if (
+            re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{1,10}", sym)
+            and sym.upper() not in COMMON_NON_GENE_UPPER
+            and (any(c.isdigit() for c in sym) or sym.upper() == sym)
+        ):
+            return sym, "Gene"
+        return clean, None
+    if (
+        BROAD_MESH_SUBSTANCE_CLASS_RE.search(clean)
+        or _NON_DRUG_INTERVENTION_RE.search(clean)
+        or _NON_CHEM_SUBSTANCE_RE.search(clean)
+    ):
+        return clean, None
+    return clean, "Chemical"
+
+
+_MESH_NON_PATHWAY_ENTITY_RE = re.compile(
+    r"\b(?:proteins?|receptors?|genes?|enzymes?|factors?|inhibitors?|antigens?|antibodies|kinases?|channels?)\b",
+    flags=re.I,
+)
+
+
 def _extract_open_targets_from_record(
     record: Dict[str, Any],
     *,
@@ -793,9 +1471,14 @@ def _extract_open_targets_from_record(
     tt_low = tt.lower()
     out: List[Tuple[str, str, str]] = []
     seen: set[str] = set()
+    prose_pool = ". ".join(
+        _clean_ws(record.get(k, ""))
+        for k in ("title", "abstract", "snippet_hint")
+        if _clean_ws(record.get(k, ""))
+    )
 
-    def add_candidate(name: str, inferred_type: str, cid: str = "") -> None:
-        clean_name = _clean_ws(name).strip(" ,;:.()[]{}")
+    def add_candidate(name: str, inferred_type: str, cid: str = "", *, require_prose: bool = False) -> None:
+        clean_name = _strip_outer_punct(name)
         if not clean_name or len(clean_name) < 2 or len(clean_name) > 90:
             return
         low = clean_name.casefold()
@@ -803,11 +1486,15 @@ def _extract_open_targets_from_record(
             return
         if _entity_matches_text(source, clean_name) and len(clean_name) <= len(source) + 4:
             return
+        if require_prose and prose_pool and not any(
+            _entity_matches_text(syn, prose_pool) for syn in _entity_synonyms_for_grounding(clean_name)
+        ):
+            return
         if low in seen:
             return
         seen.add(low)
         resolved_type = entity_align.canonicalize_entity_type(tt or inferred_type or "Other")
-        resolved_id = entity_align.make_web_entity_id(resolved_type, clean_name)
+        resolved_id = cid if cid.startswith("WEB_CTX:") else entity_align.make_web_entity_id(resolved_type, clean_name)
         out.append((clean_name, resolved_type, resolved_id))
 
     # 1. ClinicalTrials structured fields
@@ -816,30 +1503,44 @@ def _extract_open_targets_from_record(
             for cond in record.get("conditions", []) or []:
                 add_candidate(cond, "Disease")
         if tt_low in {"", "chemical"}:
-            for intr in record.get("interventions", []) or []:
-                add_candidate(intr, "Chemical")
+            ct_intrs = record.get("drug_interventions") if "drug_interventions" in record else record.get("interventions")
+            for intr in ct_intrs or []:
+                sub_name, sub_type = _classify_structured_substance(str(intr or ""))
+                if sub_type == "Chemical":
+                    add_candidate(sub_name, "Chemical")
 
-    # 2. PubMed / EuropePMC structured Chemicals & MeSH
-    if tt_low in {"", "chemical"}:
+    # 2. PubMed / EuropePMC structured Chemicals & MeSH (require prose grounding so invisible index tags never leak)
+    req_lit_prose = record.get("provider") != "ClinicalTrials"
+    if tt_low in {"", "chemical", "gene", "protein"}:
         for chem_name, chem_id in record.get("chemicals", []) or []:
-            add_candidate(chem_name, "Chemical", chem_id)
+            sub_name, sub_type = _classify_structured_substance(str(chem_name or ""))
+            if not sub_type:
+                continue
+            if tt_low == "chemical" and sub_type == "Chemical":
+                add_candidate(sub_name, "Chemical", chem_id, require_prose=req_lit_prose)
+            elif tt_low in {"gene", "protein"} and sub_type == "Gene":
+                add_candidate(sub_name, tt or "Gene", chem_id, require_prose=req_lit_prose)
+            elif not tt_low:
+                add_candidate(sub_name, sub_type, chem_id, require_prose=req_lit_prose)
 
     for mesh_name, mesh_id in record.get("mesh_terms", []) or []:
         norm_mesh = _normalize_mesh_term(mesh_name)
         if norm_mesh.casefold() in GENERIC_MESH_BLACKLIST:
             continue
+        is_valid_pathway_mesh = bool(PATHWAY_KEYWORDS_RE.search(norm_mesh) and not _MESH_NON_PATHWAY_ENTITY_RE.search(norm_mesh))
         if tt_low == "disease":
             if DISEASE_KEYWORDS_RE.search(norm_mesh):
-                add_candidate(norm_mesh, "Disease", mesh_id)
+                add_candidate(norm_mesh, "Disease", mesh_id, require_prose=req_lit_prose)
         elif tt_low == "cell":
             if CELL_KEYWORDS_RE.search(norm_mesh):
-                add_candidate(norm_mesh, "Cell", mesh_id)
+                add_candidate(norm_mesh, "Cell", mesh_id, require_prose=req_lit_prose)
         elif tt_low in {"pathway", "process", "function"}:
-            if PATHWAY_KEYWORDS_RE.search(norm_mesh) or not DISEASE_KEYWORDS_RE.search(norm_mesh):
-                add_candidate(norm_mesh, tt or "Process", mesh_id)
+            if is_valid_pathway_mesh:
+                add_candidate(norm_mesh, tt or "Pathway", mesh_id, require_prose=req_lit_prose)
         elif not tt_low:
-            inferred = "Disease" if DISEASE_KEYWORDS_RE.search(norm_mesh) else ("Cell" if CELL_KEYWORDS_RE.search(norm_mesh) else "Other")
-            add_candidate(norm_mesh, inferred, mesh_id)
+            inferred = "Disease" if DISEASE_KEYWORDS_RE.search(norm_mesh) else ("Cell" if CELL_KEYWORDS_RE.search(norm_mesh) else ("Pathway" if is_valid_pathway_mesh else "Other"))
+            if inferred != "Other":
+                add_candidate(norm_mesh, inferred, mesh_id, require_prose=req_lit_prose)
 
     if len(out) >= max_targets:
         return out[:max_targets]
@@ -853,7 +1554,12 @@ def _extract_open_targets_from_record(
             flags=re.I,
         ):
             phrase = match.group(0).strip()
-            phrase = re.sub(r"^(?:the|a|an|in|of|for|with|human|mouse|patients|advanced|metastatic|primary)\s+", "", phrase, flags=re.I)
+            phrase = re.sub(
+                r"^(?:(?:the|a|an|and|or|in|on|of|for|with|to|by|from|vs|versus|human|mouse|patients|untreated|treated|advanced|metastatic|primary|recurrent|relapsed|refractory)\s+)+",
+                "",
+                phrase,
+                flags=re.I,
+            ).strip()
             if len(phrase) >= 4:
                 add_candidate(phrase, tt or "Disease")
                 if len(out) >= max_targets:
@@ -878,6 +1584,7 @@ def _extract_open_targets_from_record(
             if (
                 len(clean_tok) >= 3
                 and clean_tok.upper() not in COMMON_NON_GENE_UPPER
+                and clean_tok.upper() not in _MECH_UPPER_STOPWORDS
                 and not clean_tok.isdigit()
                 and not re.match(r"^(?:NCT|PMID|19|20)\d+$", clean_tok)
             ):
@@ -885,15 +1592,6 @@ def _extract_open_targets_from_record(
                 if len(out) >= max_targets:
                     break
 
-    # 4. Safe descriptive fallback so recent unindexed papers are still surfaced
-    if not out and record.get("title"):
-        short_title = _clean_ws(record["title"])[:75]
-        ref_tag = record.get("external_id") or record.get("provider", "Web")
-        add_candidate(
-            f"{short_title} [{ref_tag}]",
-            tt or "Other",
-            f"WEB_CTX:{ref_tag}",
-        )
     return out[:max_targets]
 
 
@@ -1161,11 +1859,16 @@ def search_clinicaltrials(
         conditions = [_clean_ws(c) for c in (cond_mod.get("conditions") or []) if _clean_ws(c)]
 
         interventions: List[str] = []
+        drug_interventions: List[str] = []
         for intr in arms_mod.get("interventions") or []:
             iname = _clean_ws(intr.get("name"))
             itype = _clean_ws(intr.get("type")).upper()
             if iname:
-                if itype in {"DRUG", "BIOLOGICAL", "COMBINATION_Product", "DIETARY_SUPPLEMENT"}:
+                if itype in {"DRUG", "BIOLOGICAL", "COMBINATION_PRODUCT"}:
+                    interventions.insert(0, iname)
+                    if not _NON_DRUG_INTERVENTION_RE.search(iname):
+                        drug_interventions.append(iname)
+                elif itype == "DIETARY_SUPPLEMENT":
                     interventions.insert(0, iname)
                 else:
                     interventions.append(iname)
@@ -1197,8 +1900,10 @@ def search_clinicaltrials(
                 "pub_year": pub_year,
                 "pub_types": ["Clinical Trial"],
                 "trial_status": overall_status,
+                "has_results": bool(study.get("hasResults")),
                 "conditions": conditions,
                 "interventions": interventions,
+                "drug_interventions": drug_interventions,
                 "mesh_terms": [],
                 "chemicals": [],
                 "query": json.dumps(used_params, ensure_ascii=False),
@@ -1346,16 +2051,26 @@ def _fetch_entity_web_records(
     timeout: float,
     proxy_mode: str,
     providers_explicit: bool = False,
+    warnings_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, int]]:
     """Run configured keyless providers for a single source entity (and optional targets).
 
     Fast structured biomedical APIs (pubmed, clinicaltrials, europepmc) execute
     concurrently in Stage A. General web scrapers (ddg, bing) execute in Stage B
-    only when Stage A returns fewer than ``max_results`` records (or when the
-    caller explicitly requested them without structured providers).
+    only when Stage A returns 0 records (or when the caller explicitly requested
+    specific providers).
     """
     scope_terms = _extract_scope_keywords(question, exclude=[source] + list(targets or []))
     type_hint = _type_query_hint(target_type, relation)
+
+    st_canon = entity_align.canonicalize_entity_type(source_type) if source_type else ""
+    clean_src = _clean_ws(source)
+    gene_ctx = ""
+    if st_canon in {"Gene", "Protein"} and re.fullmatch(r"[A-Za-z]{2,6}", clean_src):
+        gene_ctx = " AND (gene OR protein OR mRNA OR expression OR mutation OR kinase OR receptor OR transcription OR polymorphism)"
+
+    src_syns = _entity_synonyms_for_grounding(clean_src)
+    src_or_group = "(" + " OR ".join(f'"{s}"' for s in src_syns[:4]) + ")" if len(src_syns) > 1 else f'"{clean_src}"'
 
     target_list = [str(t).strip() for t in (targets or []) if str(t).strip()]
     pair_targets: List[Optional[str]] = list(target_list[:6]) if target_list else [None]
@@ -1367,18 +2082,32 @@ def _fetch_entity_web_records(
     for tgt in pair_targets:
         scope_or = " OR ".join(f'"{t}"' for t in scope_terms[:3])
         scope_space = " ".join(scope_terms[:2])
+        fallback_lit_queries: List[str] = []
         if tgt:
-            lit_query = f'"{source}" AND "{tgt}"' + (f" AND ({scope_or})" if scope_or else "")
-            relaxed_lit_query = f"{source} {tgt}"
-            web_query = f'"{source}" "{tgt}" {scope_space}'.strip()
+            clean_tgt = _clean_ws(tgt)
+            tgt_syns = _entity_synonyms_for_grounding(clean_tgt)
+            tgt_or_group = "(" + " OR ".join(f'"{s}"' for s in tgt_syns[:4]) + ")" if len(tgt_syns) > 1 else f'"{clean_tgt}"'
+            base_quoted_pair = f'"{clean_src}" AND "{clean_tgt}"{gene_ctx}'
+            lit_query = base_quoted_pair + (f" AND ({scope_or})" if scope_or else "")
+            if scope_or:
+                fallback_lit_queries.append(base_quoted_pair)
+            if len(src_syns) > 1 or len(tgt_syns) > 1:
+                syn_q = f"{src_or_group} AND {tgt_or_group}{gene_ctx}"
+                if syn_q not in fallback_lit_queries and syn_q != lit_query:
+                    fallback_lit_queries.append(syn_q)
+            web_query = f'"{clean_src}" "{clean_tgt}" {scope_space}'.strip()
         else:
-            lit_query = f'"{source}"'
+            lit_query = f'"{clean_src}"{gene_ctx}'
             if scope_or:
                 lit_query += f" AND ({scope_or})"
+                fallback_lit_queries.append(f'"{clean_src}"{gene_ctx}' + (f" AND {type_hint}" if type_hint else ""))
             elif type_hint:
                 lit_query += f" AND {type_hint}"
-            relaxed_lit_query = f"{source} {scope_space}".strip()
-            web_query = f'"{source}" {scope_space or (target_type or "")}'.strip()
+            if len(src_syns) > 1:
+                syn_open_q = f"{src_or_group}{gene_ctx}" + (f" AND {type_hint}" if type_hint else "")
+                if syn_open_q not in fallback_lit_queries and syn_open_q != lit_query:
+                    fallback_lit_queries.append(syn_open_q)
+            web_query = f'"{clean_src}" {scope_space or (target_type or "")}'.strip()
 
         provider_set = list(providers)
 
@@ -1392,9 +2121,13 @@ def _fetch_entity_web_records(
                     timeout=timeout,
                     proxy_mode=proxy_mode,
                 )
-                if not recs and relaxed_lit_query != lit_query:
+                last_q = lit_query
+                for fb_q in fallback_lit_queries:
+                    if recs:
+                        break
+                    last_q = fb_q
                     recs = search_pubmed(
-                        relaxed_lit_query,
+                        fb_q,
                         max_results=max_results,
                         year_from=year_from,
                         timeout=timeout,
@@ -1403,7 +2136,7 @@ def _fetch_entity_web_records(
                 if not recs and "europepmc" not in provider_set:
                     try:
                         recs = search_europepmc(
-                            relaxed_lit_query,
+                            last_q,
                             max_results=max_results,
                             year_from=year_from,
                             timeout=timeout,
@@ -1428,6 +2161,16 @@ def _fetch_entity_web_records(
                     timeout=timeout,
                     proxy_mode=proxy_mode,
                 )
+                for fb_q in fallback_lit_queries:
+                    if recs:
+                        break
+                    recs = search_europepmc(
+                        fb_q,
+                        max_results=max_results,
+                        year_from=year_from,
+                        timeout=timeout,
+                        proxy_mode=proxy_mode,
+                    )
                 return recs, int((time.monotonic() - t0) * 1000)
             if prov == "clinicaltrials":
                 recs = search_clinicaltrials(
@@ -1477,8 +2220,8 @@ def _fetch_entity_web_records(
                     except Exception as exc:
                         errors.append({"source": source, "target": tgt, "provider": prov, "error": f"{type(exc).__name__}: {exc}"})
 
-        # Stage B (general web scrapers): run when Stage A yielded insufficient hits or caller explicitly asked for web scrapers
-        need_stage_b = bool(stage_b) and (providers_explicit or len(pair_records) < max(1, int(max_results)))
+        # Stage B (general web scrapers): run only when Stage A returned 0 hits or caller explicitly requested providers
+        need_stage_b = bool(stage_b) and (providers_explicit or len(pair_records) == 0)
         if need_stage_b:
             web_first = [p for p in stage_b if not (p == "bing" and "ddg" in stage_b)]
             ddg_ok = False
@@ -1489,6 +2232,15 @@ def _fetch_entity_web_records(
                     try:
                         recs, ms = fut.result()
                         timings_ms[prov] = timings_ms.get(prov, 0) + ms
+                        if not recs and warnings_out is not None:
+                            warnings_out.append(
+                                {
+                                    "source": source,
+                                    "target": tgt,
+                                    "provider": prov,
+                                    "warning": "empty_or_unparseable_serp_response",
+                                }
+                            )
                         for r in recs:
                             r["_queried_target"] = tgt
                             r["_scope_terms"] = scope_terms
@@ -1501,6 +2253,15 @@ def _fetch_entity_web_records(
                 try:
                     recs, ms = call_provider("bing")
                     timings_ms["bing"] = timings_ms.get("bing", 0) + ms
+                    if not recs and warnings_out is not None:
+                        warnings_out.append(
+                            {
+                                "source": source,
+                                "target": tgt,
+                                "provider": "bing",
+                                "warning": "empty_or_unparseable_serp_response",
+                            }
+                        )
                     for r in recs:
                         r["_queried_target"] = tgt
                         r["_scope_terms"] = scope_terms
@@ -1530,6 +2291,7 @@ _CELL_LINE_BLACKLIST = {
     "u251", "u87", "u87mg", "hela", "hek293", "hek293t", "mcf7", "mcf-7",
     "a549", "panc1", "panc-1", "bxpc3", "bxpc-3", "mia paca-2", "hepg2",
     "huh7", "jurkat", "thp1", "thp-1", "raw264.7", "nih3t3", "3t3",
+    "mda-mb-231", "mda-mb-468", "ht29", "ht-29", "sw480", "hct116", "pc3", "lncap",
 }
 _MECH_UPPER_STOPWORDS = {
     "AND", "THE", "FOR", "VIA", "WITH", "FROM", "INTO", "THAT", "THIS",
@@ -1537,7 +2299,8 @@ _MECH_UPPER_STOPWORDS = {
     "MODELS", "CONTROL", "VEHICLE", "GROUP", "GROUPS", "PATIENT", "PATIENTS",
     "TUMOR", "TUMORS", "CANCER", "SURVIVAL", "DATA", "FIG", "FIGS", "TABLE",
     "GIC", "IJMS", "PLOS", "BMC", "JAMA", "NEJM", "LANCET", "NATURE", "SCIENCE",
-    "PLACEBO", "SALINE", "STANDARD",
+    "PLACEBO", "SALINE", "STANDARD", "FACTOR", "COHORT", "COHORTS", "ARM", "ARMS",
+    "DZHK", "MB", "COV", "CS",
 }
 _GENERIC_SCOPE_BLACKLIST = {
     "sensitivity", "sensitization", "resistance", "survival", "response", "responses",
@@ -1712,7 +2475,14 @@ def _infer_scope_entity_type(term: str) -> Optional[str]:
             or any(g in clean for g in "αβγδκ")
         ):
             if (
-                not re.match(r"^(?:COVID|SARS|PHASE|TYPE|GRADE|STAGE|FIG|TABLE|PAGE|IC|EC|GI)-", clean, flags=re.I)
+                not re.match(
+                    r"^(?:COVID|SARS|COV|PHASE|TYPE|GRADE|STAGE|FIG|TABLE|PAGE|IC|EC|GI|FACTOR|COHORT|GROUP|ARM|"
+                    r"LIGAND|RECEPTOR|SUBUNIT|DOMAIN|CHAIN|ANTIGEN|KINASE|PROTEIN|"
+                    r"FIRE|CHECKMATE|KEYNOTE|TROPION|DESTINY|CODEBREAK|HARMONI|MAESTRO|EMERALD|INDIGO|IDENTITY|CRYSTAL|TRAILBLAZER|"
+                    r"VX|AMG|AZD|BMS|MK|PF|BI|BAY|GSK|RO)-",
+                    clean,
+                    flags=re.I,
+                )
                 and clean.upper() not in COMMON_NON_GENE_UPPER
                 and clean.upper() not in _MECH_UPPER_STOPWORDS
             ):
@@ -1735,6 +2505,8 @@ def _extract_mechanism_entities(
     *,
     source: str,
     target: Optional[str] = None,
+    source_type: Optional[str] = None,
+    target_type: Optional[str] = None,
     snippet: str = "",
     scope_terms: Sequence[str] = (),
     max_entities: int = 2,
@@ -1748,6 +2520,8 @@ def _extract_mechanism_entities(
     snip = _clean_ws(snippet or record.get("snippet_hint", ""))
     full_text = ". ".join(x for x in (title, snip, abstract) if x)
     text_pool = ". ".join(x for x in (title, snip, abstract[:700]) if x)
+    st_canon = entity_align.canonicalize_entity_type(source_type) if source_type else ""
+    tt_canon = entity_align.canonicalize_entity_type(target_type) if target_type else ""
 
     excluded_abbrs = {
         abbr.casefold()
@@ -1756,6 +2530,8 @@ def _extract_mechanism_entities(
             + (_extract_inline_abbreviations(full_text, target) if target else [])
         )
     }
+    source_syns = {s.casefold() for s in _entity_synonyms_for_grounding(source)}
+    target_syns = {s.casefold() for s in _entity_synonyms_for_grounding(target)} if target else set()
 
     out: List[Tuple[str, str]] = []
     seen_keys: set[str] = set()
@@ -1763,7 +2539,7 @@ def _extract_mechanism_entities(
     def add_mech(raw_name: str, raw_type: str) -> None:
         if len(out) >= max_entities:
             return
-        clean_name = _clean_ws(raw_name).strip(" ,;:.()[]{}")
+        clean_name = _strip_outer_punct(raw_name)
         if not clean_name or len(clean_name) < 3 or len(clean_name) > 80:
             return
         low = clean_name.casefold()
@@ -1773,6 +2549,8 @@ def _extract_mechanism_entities(
             or low in _CELL_LINE_BLACKLIST
             or low in _GENERIC_SCOPE_BLACKLIST
             or low in excluded_abbrs
+            or low in source_syns
+            or low in target_syns
             or up in COMMON_NON_GENE_UPPER
             or up in _MECH_UPPER_STOPWORDS
         ):
@@ -1789,16 +2567,25 @@ def _extract_mechanism_entities(
         seen_keys.update(variants)
         out.append((clean_name, entity_align.canonicalize_entity_type(raw_type)))
 
-    # 1. Structured chemicals / interventions
+    # 1. Structured chemicals / proteins / interventions
+    # When source_type is Chemical, do not pull unrequested comparator/co-drugs as mechanism intermediaries
+    # (explicitly queried co-drugs in scope_terms are still captured in Step 6).
     for chem_item in record.get("chemicals", []) or []:
         chem_name = chem_item[0] if isinstance(chem_item, (list, tuple)) else chem_item
-        add_mech(str(chem_name or ""), "Chemical")
+        sub_name, sub_type = _classify_structured_substance(str(chem_name or ""))
+        if sub_type == "Gene":
+            add_mech(sub_name, "Gene")
+        elif sub_type == "Chemical" and st_canon != "Chemical":
+            add_mech(sub_name, "Chemical")
         if len(out) >= max_entities:
             return out
 
-    if record.get("provider") == "ClinicalTrials":
-        for intr in record.get("interventions", []) or []:
-            add_mech(str(intr or ""), "Chemical")
+    if record.get("provider") == "ClinicalTrials" and st_canon != "Chemical":
+        ct_intrs = record.get("drug_interventions") if "drug_interventions" in record else record.get("interventions")
+        for intr in ct_intrs or []:
+            sub_name, sub_type = _classify_structured_substance(str(intr or ""))
+            if sub_type == "Chemical":
+                add_mech(sub_name, "Chemical")
             if len(out) >= max_entities:
                 return out
 
@@ -1808,24 +2595,42 @@ def _extract_mechanism_entities(
         norm_mesh = _normalize_mesh_term(str(mesh_name or ""))
         if not norm_mesh or norm_mesh.casefold() in GENERIC_MESH_BLACKLIST:
             continue
-        if PATHWAY_KEYWORDS_RE.search(norm_mesh):
+        if PATHWAY_KEYWORDS_RE.search(norm_mesh) and not _MESH_NON_PATHWAY_ENTITY_RE.search(norm_mesh):
             add_mech(norm_mesh, "Pathway")
         elif CELL_KEYWORDS_RE.search(norm_mesh):
             add_mech(norm_mesh, "Cell")
-        elif DISEASE_KEYWORDS_RE.search(norm_mesh):
+        elif DISEASE_KEYWORDS_RE.search(norm_mesh) and tt_canon not in {"Disease", "Phenotype"} and not (target and DISEASE_KEYWORDS_RE.search(target)):
             add_mech(norm_mesh, "Disease")
         if len(out) >= max_entities:
             return out
 
     # 3. High-precision gene/protein extraction from title/snippet/abstract lead
+    # 3.0 Canonical ion-channel protein aliases (e.g., NaV1.8 -> SCN10A, NaV1.7 -> SCN9A)
+    if re.search(r"\bNa\s*V\s*1\.8\b", text_pool, flags=re.I):
+        add_mech("SCN10A", "Gene")
+        if len(out) >= max_entities:
+            return out
+    if re.search(r"\bNa\s*V\s*1\.7\b", text_pool, flags=re.I):
+        add_mech("SCN9A", "Gene")
+        if len(out) >= max_entities:
+            return out
+
+    _non_gene_hyphen_prefix_re = re.compile(
+        r"^(?:COVID|SARS|COV|PHASE|TYPE|GRADE|STAGE|FIG|TABLE|PAGE|IC|EC|GI|FACTOR|COHORT|GROUP|ARM|DZHK|MB|CS|"
+        r"LIGAND|RECEPTOR|SUBUNIT|DOMAIN|CHAIN|ANTIGEN|KINASE|PROTEIN|"
+        r"FIRE|CHECKMATE|KEYNOTE|TROPION|DESTINY|CODEBREAK|HARMONI|MAESTRO|EMERALD|INDIGO|IDENTITY|CRYSTAL|TRAILBLAZER|"
+        r"VX|AMG|AZD|BMS|MK|PF|BI|BAY|GSK|RO)-",
+        flags=re.I,
+    )
+
     # 3a. Hyphenated/Greek gene/protein symbols (e.g., HIF-1α, HIF-1alpha, NF-κB, MMP-9, PD-L1, c-Myc)
     for match in re.finditer(
-        r"\b([A-Za-z][A-Za-z0-9]{1,7}-(?:\d+[αβγδκ]?|[αβγδκ]|alpha|beta|gamma|delta|kappa)|"
-        r"[A-Z]{2,6}[αβγδκ]|(?:c|v|N|L)-[A-Z][a-z0-9]{2,6})\b",
+        r"(?<![A-Za-z0-9-])([A-Za-z][A-Za-z0-9]{1,7}-(?:\d+[αβγδκ]?|[αβγδκ]|alpha|beta|gamma|delta|kappa)|"
+        r"[A-Z]{2,6}[αβγδκ]|(?:c|v|N|L)-[A-Z][a-z0-9]{2,6})(?![A-Za-z0-9αβγδκ]|\.[0-9]|-[A-Za-z0-9αβγδκ])",
         text_pool,
     ):
         tok = match.group(1).strip("-")
-        if not re.match(r"^(?:COVID|SARS|PHASE|TYPE|GRADE|STAGE|FIG|TABLE|PAGE|IC|EC|GI)-", tok, flags=re.I):
+        if not _non_gene_hyphen_prefix_re.match(tok):
             add_mech(tok, "Gene")
             if len(out) >= max_entities:
                 return out
@@ -1833,15 +2638,18 @@ def _extract_mechanism_entities(
     # 3b. Mechanistic verb + uppercase bio-symbol (case-sensitive symbol capture)
     for match in re.finditer(
         r"(?i:\b(?:inhibit|activat|suppress|upregulat|downregulat|bind|target|phosphorylat|mediat|modulat|degrad|stabiliz|block)\w*\s+(?:of\s+)?)"
-        r"([A-Z][A-Za-z0-9-]{2,10}(?:α|β|γ|δ|κ)?)\b",
+        r"([A-Z][A-Za-z0-9-]{2,10}(?:α|β|γ|δ|κ)?)(?![A-Za-z0-9αβγδκ]|\.[0-9])",
         text_pool,
     ):
         tok = match.group(1).strip("-")
         if (
-            sum(1 for c in tok if c.isupper()) >= 2
-            or any(c.isdigit() for c in tok)
-            or "-" in tok
-            or any(g in tok for g in "αβγδκ")
+            not _non_gene_hyphen_prefix_re.match(tok)
+            and (
+                sum(1 for c in tok if c.isupper()) >= 2
+                or any(c.isdigit() for c in tok)
+                or "-" in tok
+                or any(g in tok for g in "αβγδκ")
+            )
         ):
             add_mech(tok, "Gene")
             if len(out) >= max_entities:
@@ -1915,17 +2723,28 @@ def _records_to_brick_rows(
     for rec in ordered_records:
         queried_target = rec.get("_queried_target")
         scope_terms = rec.get("_scope_terms") or []
+
+        # Mandatory Dual-Entity Grounding across ALL providers (PubMed, EuropePMC, ClinicalTrials, DDG, Bing)
+        if not _verify_entity_grounded_in_record(source, source_type, rec, role="source"):
+            continue
+        if queried_target and not _verify_entity_grounded_in_record(queried_target, target_type, rec, role="target"):
+            continue
+
         analysis = _analyze_text_evidence(
             rec.get("title", ""),
             rec.get("abstract", ""),
             source=source,
             target=queried_target,
+            source_type=source_type,
+            target_type=target_type,
+            origin=str(rec.get("origin", "")),
+            has_results=bool(rec.get("has_results")),
             scope_terms=scope_terms,
             pub_types=rec.get("pub_types"),
             trial_status=rec.get("trial_status", ""),
         )
 
-        # Require at least source mention or structured trial match to avoid unrelated web hits
+        # Require at least source mention in snippet for general web hits
         if rec.get("origin") == "web_general" and not analysis["source_in_snippet"]:
             continue
         if queried_target and rec.get("origin") == "web_general" and not (
@@ -1962,7 +2781,11 @@ def _records_to_brick_rows(
             base_conf += 0.05
         if analysis["cautions"]:
             base_conf = min(base_conf, 0.55)
-        if is_reagent:
+        if analysis["polarity"] == "neutral":
+            base_conf = min(base_conf, 0.52)
+        if is_reagent or any(
+            c in analysis["cautions"] for c in ("DISEASE_INDUCING_MODEL", "EXPERIMENTAL_REAGENT_OR_VEHICLE")
+        ):
             base_conf = min(base_conf, 0.30)
         confidence = round(min(0.78, max(0.25, base_conf)), 3)
 
@@ -1977,6 +2800,8 @@ def _records_to_brick_rows(
             cond_parts.append(str(rec["journal"])[:60])
         if analysis["polarity"] == "negative":
             cond_parts.append("polarity=negative")
+        elif analysis["polarity"] == "neutral":
+            cond_parts.append("polarity=neutral")
         condition_str = "; ".join(cond_parts) or "web_supplement"
 
         ref_badge = rec.get("external_id") or rec.get("url") or provider
@@ -2000,10 +2825,14 @@ def _records_to_brick_rows(
                 rank_score += 0.15
             if _entity_matches_text(tgt_name, snippet_text):
                 rank_score += 0.20
-            if analysis["cautions"]:
+            if analysis["cautions"] and analysis["polarity"] == "negative":
                 # Keep real negative/safety/retraction studies prominently surfaced alongside positive findings
                 rank_score += 0.12
-            if is_reagent:
+            elif analysis["polarity"] == "neutral":
+                rank_score -= 0.08
+            if is_reagent or any(
+                c in analysis["cautions"] for c in ("DISEASE_INDUCING_MODEL", "EXPERIMENTAL_REAGENT_OR_VEHICLE")
+            ):
                 rank_score -= 0.45
             if rec.get("pub_year", "").isdigit():
                 rank_score += min(0.10, max(0.0, (int(rec["pub_year"]) - 2018) * 0.012))
@@ -2045,7 +2874,7 @@ def _records_to_brick_rows(
                 "polarity": analysis["polarity"],
                 "cautions": list(analysis["cautions"]),
                 "selected_snippet": snippet_text,
-                "abstract_preview": _clean_ws(rec.get("abstract", ""))[:1200],
+                "abstract_preview": _clean_ws(rec.get("abstract", ""))[:3000],
                 "query": rec.get("query", ""),
                 "mechanism_entities": [],
             }
@@ -2103,8 +2932,8 @@ def _records_to_brick_rows(
         can_bridge = (
             extract_mechanism_bridges
             and not ctx["is_reagent"]
-            and "RETRACTED" not in analysis["cautions"]
-            and not (ctx["queried_target"] and analysis["polarity"] == "negative")
+            and not entity_align.is_noise_evidence_row(row)
+            and analysis["polarity"] == "positive"
         )
         if can_bridge:
             bridge_target = ctx["queried_target"] or (
@@ -2114,6 +2943,8 @@ def _records_to_brick_rows(
                 ctx["rec"],
                 source=source,
                 target=bridge_target,
+                source_type=source_type,
+                target_type=ctx["tgt_type"],
                 snippet=ctx["snippet_text"],
                 scope_terms=ctx["scope_terms"],
                 max_entities=2,
@@ -2242,6 +3073,7 @@ def supplement_kg_results(
             "filtered_noise_cards": [],
             "raw_web_rows": [],
             "errors": [],
+            "warnings": [],
         }
 
     chosen_entities, gate_info = select_entities_for_web_supplement(
@@ -2279,6 +3111,7 @@ def supplement_kg_results(
             "filtered_noise_cards": [],
             "raw_web_rows": [],
             "errors": [],
+            "warnings": [],
         }
 
     # Tier 1: Index ALL local KG subgraph nodes across path.{0,2,4,6,...}
@@ -2288,24 +3121,31 @@ def supplement_kg_results(
     raw_web_rows: List[Dict[str, Any]] = []
     web_cards: List[Dict[str, Any]] = []
     all_errors: List[Dict[str, Any]] = []
+    all_warnings: List[Dict[str, Any]] = []
     provider_timings_ms: Dict[str, int] = {}
     providers_explicit = bool(web_providers and str(web_providers).strip().lower() != "auto")
 
     for ent_idx, ent in enumerate(chosen_entities):
-        fetched = _fetch_entity_web_records(
-            ent,
-            targets=target_entities,
-            source_type=source_entity_type,
-            target_type=target_entity_type,
-            relation=relation,
-            question=question,
-            providers=providers,
-            max_results=web_max_results,
-            year_from=web_year_from,
-            timeout=web_timeout,
-            proxy_mode=web_proxy_mode,
-            providers_explicit=providers_explicit,
-        )
+        call_kwargs: Dict[str, Any] = {
+            "targets": target_entities,
+            "source_type": source_entity_type,
+            "target_type": target_entity_type,
+            "relation": relation,
+            "question": question,
+            "providers": providers,
+            "max_results": web_max_results,
+            "year_from": web_year_from,
+            "timeout": web_timeout,
+            "proxy_mode": web_proxy_mode,
+            "providers_explicit": providers_explicit,
+        }
+        if _fetch_entity_web_records is globals().get("_fetch_entity_web_records"):
+            try:
+                fetched = _fetch_entity_web_records(ent, warnings_out=all_warnings, **call_kwargs)
+            except TypeError:
+                fetched = _fetch_entity_web_records(ent, **call_kwargs)
+        else:
+            fetched = _fetch_entity_web_records(ent, **call_kwargs)
         if len(fetched) == 3:
             recs, errs, ent_timings = fetched
             for prov_name, ms in (ent_timings or {}).items():
@@ -2498,6 +3338,7 @@ def supplement_kg_results(
         "raw_web_rows_count": int(len(raw_web_rows)),
         "total_rows": int(len(merged_df)),
         "errors": all_errors,
+        "warnings": all_warnings,
         "cards": web_cards,
         "filtered_noise_cards": filtered_noise_cards,
         "raw_web_rows": raw_web_rows,

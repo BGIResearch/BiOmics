@@ -47,7 +47,12 @@ except Exception:  # pragma: no cover
     TaskContract = None
 
 try:
-    from entity_align import _greek_ascii, is_negative_polarity_row, is_noise_evidence_row
+    from entity_align import (
+        _greek_ascii,
+        is_negative_polarity_row,
+        is_neutral_polarity_row,
+        is_noise_evidence_row,
+    )
 except Exception:  # pragma: no cover
     def _greek_ascii(text: str) -> str:
         return text
@@ -60,7 +65,15 @@ except Exception:  # pragma: no cover
             for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
             if _clean(row_or_mapping.get(k))
         ).casefold()
-        return any(tok in cond for tok in ("retracted", "reagent_inducible_system"))
+        return any(
+            tok in cond
+            for tok in (
+                "retracted",
+                "reagent_inducible_system",
+                "disease_inducing_model",
+                "experimental_reagent_or_vehicle",
+            )
+        )
 
     def is_negative_polarity_row(row_or_mapping: Any) -> bool:
         if not isinstance(row_or_mapping, Mapping):
@@ -83,6 +96,7 @@ except Exception:  # pragma: no cover
                 "not_associated",
                 "failed_endpoint",
                 "lack_of_efficacy",
+                "adverse_or_toxicity",
                 "trial_terminated",
                 "trial_withdrawn",
                 "trial_stopped",
@@ -96,6 +110,19 @@ except Exception:  # pragma: no cover
                 cond,
             )
         )
+
+    def is_neutral_polarity_row(row_or_mapping: Any) -> bool:
+        if not isinstance(row_or_mapping, Mapping):
+            return False
+        for key in ("evidence.polarity", "evidence_polarity", "polarity"):
+            if _clean(row_or_mapping.get(key)).casefold() == "neutral":
+                return True
+        cond = " ".join(
+            _clean(row_or_mapping.get(k))
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+            if _clean(row_or_mapping.get(k))
+        ).casefold()
+        return bool(re.search(r"\bpolarity\s*=\s*neutral\b", cond) or "trial_protocol_only" in cond)
 
 
 DEFAULT_STRONG_CURATED = {
@@ -180,8 +207,14 @@ SNIPPET_RELATION_CUES = (
     "progenitor",
 )
 SNIPPET_NEGATION_PATTERNS = (
-    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect)\b",
-    r"\bdo(?:es)?\s+not\s+support\s+(?:the\s+)?(?:use|clinical\s+use|efficacy)\b",
+    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect|improvement)\b",
+    r"\bdo(?:es)?\s+not\s+support\s+(?:the\s+)?(?:use|clinical\s+use|efficacy|utiliz\w*|administ\w*|prescrib\w*|combin\w*|treat\w*|adding|continu\w*)\b",
+    r"\b(?:was|were)\s+not\s+shown\s+to\s+(?:improve|prolong|extend|increase|reduce|prevent|benefit|enhance)\b",
+    r"\bdid\s+not\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|prevent|shorten|demonstrate\s+efficacy)\b",
+    r"\bdid\s+not\s+result\s+in\s+(?:a\s+)?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b",
+    r"\b(?:associated\s+with|resulted\s+in|caused)\s+(?:poorer|worse|worsened|worsening|inferior)\s+(?:[a-z-]+\s+){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b",
+    r"\bunfavorable\s+risk[- ]benefit\b",
+    r"\b(?:trials?|studies|study)\b[^.;]{0,90}\b(?:was|were)\s+(?:terminated|withdrawn|halted|stopped(?:\s+early)?|discontinued\s+early)\b",
     r"\bnot\s+(?:significantly\s+)?(?:associated|effective)\b",
     r"\bnot\s+related\b",
     r"\bnot\s+correlated\b",
@@ -191,9 +224,14 @@ SNIPPET_NEGATION_PATTERNS = (
     r"\bwithout\s+(?:evidence|association)\b",
     r"\bretract(?:ed|ion)\b",
     r"\breagent_inducible_system\b",
+    r"\bdisease_inducing_model\b",
+    r"\bexperimental_reagent_or_vehicle\b",
+    r"\badverse_or_toxicity\b",
+    r"\btrial_protocol_only\b",
     r"\bexpression_of_concern\b",
     r"\btrial_(?:terminated|withdrawn|stopped|suspended)\b",
     r"\bpolarity\s*=\s*negative\b",
+    r"\bpolarity\s*=\s*neutral\b",
     r"\bno_effect_or_association\b",
     r"\bnot_supported\b",
     r"\bnot_associated\b",
@@ -475,9 +513,11 @@ def _snippet_supported_weak(
     candidate_side: str,
 ) -> tuple[bool, str]:
     if is_noise_evidence_row(fields):
-        return False, "noise evidence (retracted/reagent inducible) is excluded from snippet support"
+        return False, "noise evidence (retracted/reagent/model/vehicle) is excluded from snippet support"
     if is_negative_polarity_row(fields):
         return False, "negative-polarity evidence is excluded from positive snippet support"
+    if is_neutral_polarity_row(fields):
+        return False, "neutral/protocol-only trial registration is excluded from verified snippet support"
     snippet = " ".join(
         _clean(fields.get(key))
         for key in ["original_relation", "evidence_text", "condition"]
@@ -677,8 +717,9 @@ def classify_evidence_row(
     cond_and_cautions = _condition_and_cautions_text(row)
     is_noise = is_noise_evidence_row(row)
     is_negative = is_negative_polarity_row(row) or (
-        bool(cond_and_cautions) and _has_negation_or_contradiction(cond_and_cautions)
+        bool(cond_and_cautions) and _has_negation_or_contradiction(cond_and_cautions) and not is_neutral_polarity_row(row)
     )
+    is_neutral = is_neutral_polarity_row(row)
 
     if is_drop_relation:
         evidence_group = "drop"
@@ -695,12 +736,17 @@ def classify_evidence_row(
             evidence_group = "weak_trace"
             answer_role = "weak_trace"
             candidate_eligible = False
-            reason = f"noise evidence (retracted/reagent inducible) demoted to weak trace: {fields['relation'] or 'missing'}"
+            reason = f"noise evidence (retracted/reagent/model/vehicle) demoted to weak trace: {fields['relation'] or 'missing'}"
         elif is_negative:
             evidence_group = "weak_trace"
             answer_role = "weak_trace"
             candidate_eligible = False
             reason = f"negative-polarity evidence demoted to weak trace: {fields['relation'] or 'missing'}"
+        elif is_neutral:
+            evidence_group = "weak_trace"
+            answer_role = "weak_trace"
+            candidate_eligible = False
+            reason = f"neutral/protocol-only clinical trial registration demoted to weak trace: {fields['relation'] or 'missing'}"
         else:
             snippet_supported, snippet_reason = _snippet_supported_weak(
                 fields,
@@ -723,14 +769,18 @@ def classify_evidence_row(
                 answer_role = "weak_trace"
                 candidate_eligible = False
                 reason = f"weak trace relation: {fields['relation'] or 'missing'}; {snippet_reason}"
-    elif is_noise or is_negative:
+    elif is_noise or is_negative or is_neutral:
         evidence_group = "weak_trace"
         answer_role = "weak_trace"
         candidate_eligible = False
         reason = (
-            "noise evidence (retracted/reagent inducible) cannot serve as candidate answer"
+            "noise evidence (retracted/reagent/model/vehicle) cannot serve as candidate answer"
             if is_noise
-            else "negative-polarity evidence cannot serve as positive candidate answer"
+            else (
+                "negative-polarity evidence cannot serve as positive candidate answer"
+                if is_negative
+                else "neutral/protocol-only clinical trial registration cannot serve as positive candidate answer"
+            )
         )
     elif is_strong_relation and type_match and scope_match and candidate_match and stage_allowed:
         evidence_group = "strong_curated"

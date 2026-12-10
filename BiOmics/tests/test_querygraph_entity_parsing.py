@@ -751,4 +751,21 @@ def test_query_relation_with_fallback_preserves_raw_web_rows_attr(monkeypatch):
     assert diag["web_supplement"]["raw_web_rows"] == raw_rows
 
 
+def test_extract_entities_preserves_single_comma_ontology_labels_and_splits_lists():
+    assert _extract_entities_from_text("Diabetes Mellitus, Type 2") == ["Diabetes Mellitus, Type 2"]
+    assert _extract_entities_from_text("CD4-positive, alpha-beta T cell") == ["CD4-positive, alpha-beta T cell"]
+    assert _extract_entities_from_text("CD14-positive, CD16-negative classical monocyte") == [
+        "CD14-positive, CD16-negative classical monocyte"
+    ]
+    assert _extract_entities_from_text("Carcinoma, Pancreatic") == ["Carcinoma, Pancreatic"]
+    assert _extract_entities_from_text("Arthritis, Rheumatoid") == ["Arthritis, Rheumatoid"]
+    # True comma-separated lists still split cleanly
+    assert _extract_entities_from_text("colorectal cancer, pancreatic cancer") == [
+        "colorectal cancer",
+        "pancreatic cancer",
+    ]
+    assert _extract_entities_from_text("TP53, EGFR, KRAS") == ["TP53", "EGFR", "KRAS"]
+
+
+
 

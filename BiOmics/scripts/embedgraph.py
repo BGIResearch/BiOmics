@@ -181,6 +181,7 @@ def _slot_is_noise_or_negative(parsed_cols, idx):
         and (
             entity_align.is_noise_evidence_row(edge_row)
             or entity_align.is_negative_polarity_row(edge_row)
+            or (hasattr(entity_align, "is_neutral_polarity_row") and entity_align.is_neutral_polarity_row(edge_row))
         )
     )
 
@@ -191,6 +192,7 @@ def _is_noise_or_negative_row(row, *, count_mode=False):
         return bool(
             entity_align.is_noise_evidence_row(row)
             or entity_align.is_negative_polarity_row(row)
+            or (hasattr(entity_align, "is_neutral_polarity_row") and entity_align.is_neutral_polarity_row(row))
         )
 
     neg_cnt = entity_align._row_lookup(row, "negative_evidence_count", 0)
@@ -207,6 +209,7 @@ def _is_noise_or_negative_row(row, *, count_mode=False):
         return bool(
             entity_align.is_noise_evidence_row(row)
             or entity_align.is_negative_polarity_row(row)
+            or (hasattr(entity_align, "is_neutral_polarity_row") and entity_align.is_neutral_polarity_row(row))
         )
 
     if max_len == 0:
@@ -220,6 +223,7 @@ def _is_noise_or_negative_row(row, *, count_mode=False):
             and (
                 entity_align.is_noise_evidence_row(scalar_row)
                 or entity_align.is_negative_polarity_row(scalar_row)
+                or (hasattr(entity_align, "is_neutral_polarity_row") and entity_align.is_neutral_polarity_row(scalar_row))
             )
         )
 

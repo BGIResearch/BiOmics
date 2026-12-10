@@ -105,6 +105,8 @@ CASE_SENSITIVE_TYPES = {"Gene", "Protein", "Mutation", "Species"}
 NOISE_CAUTION_MARKERS = (
     "RETRACTED",
     "REAGENT_INDUCIBLE_SYSTEM",
+    "DISEASE_INDUCING_MODEL",
+    "EXPERIMENTAL_REAGENT_OR_VEHICLE",
 )
 
 NEGATIVE_CAUTION_MARKERS = (
@@ -114,10 +116,15 @@ NEGATIVE_CAUTION_MARKERS = (
     "FAILED_ENDPOINT",
     "LACK_OF_EFFICACY",
     "ANTAGONISTIC",
+    "ADVERSE_OR_TOXICITY",
     "TRIAL_TERMINATED",
     "TRIAL_WITHDRAWN",
     "TRIAL_STOPPED",
     "TRIAL_SUSPENDED",
+)
+
+NEUTRAL_CAUTION_MARKERS = (
+    "TRIAL_PROTOCOL_ONLY",
 )
 
 SYNTHETIC_ID_PREFIXES = (
@@ -444,6 +451,24 @@ def is_negative_polarity_row(row_or_mapping: Any) -> bool:
 
     caution_tokens = set(_extract_caution_tokens(row_or_mapping))
     return any(marker in caution_tokens for marker in NEGATIVE_CAUTION_MARKERS)
+
+
+def is_neutral_polarity_row(row_or_mapping: Any) -> bool:
+    """Return True for neutral / unverified clinical-trial protocol rows."""
+    if row_or_mapping is None:
+        return False
+    for key in ("evidence.polarity", "evidence_polarity", "polarity"):
+        if _clean_scalar(_row_lookup(row_or_mapping, key)).casefold() == "neutral":
+            return True
+    cond_lower = _extract_condition_texts(row_or_mapping).casefold()
+    if re.search(r"\bpolarity\s*=\s*neutral\b", cond_lower):
+        return True
+    for marker in NEUTRAL_CAUTION_MARKERS:
+        marker_lower = marker.casefold()
+        if f"[{marker_lower}]" in cond_lower or marker_lower in cond_lower:
+            return True
+    caution_tokens = set(_extract_caution_tokens(row_or_mapping))
+    return any(marker in caution_tokens for marker in NEUTRAL_CAUTION_MARKERS)
 
 
 def _should_skip_case_expand(entity: str) -> bool:

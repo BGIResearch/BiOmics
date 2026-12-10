@@ -97,6 +97,49 @@ def _post_api(url: str, payload: dict) -> requests.Response:
     return session.post(url, json=payload, timeout=API_TIMEOUT)
 
 
+_SINGLE_COMMA_SUBTYPE_MODIFIER_RE = re.compile(
+    r"^(?:type|types|stage|stages|grade|grades|class|phase|group|form|subtype|variant)\s+[0-9ivxab]+\b",
+    flags=re.I,
+)
+_SINGLE_COMMA_INVERTED_MODIFIER_RE = re.compile(
+    r"^(?:human|mouse|rat|murine|bovine|recombinant|insulin-dependent|non-insulin-dependent|"
+    r"rheumatoid|juvenile|acute|chronic|congenital|hereditary|familial|idiopathic|primary|"
+    r"secondary|malignant|benign|metastatic|pancreatic|hepatic|renal|pulmonary|cardiac|"
+    r"cerebral|colorectal|gastric|ovarian|prostate|mammary|squamous|small\s+cell|"
+    r"non-small\s+cell|cultured|tumor|neoplastic|single\s+nucleotide|duchenne|becker|"
+    r"messenger|transfer|ribosomal)$",
+    flags=re.I,
+)
+_CELL_SURFACE_MARKER_PREFIX_RE = re.compile(
+    r"-(?:positive|negative|low|high|bright|dim)$",
+    flags=re.I,
+)
+_CELL_ONTOLOGY_TAIL_NOUN_RE = re.compile(
+    r"\b(?:cells?|monocytes?|lymphocytes?|macrophages?|thymocytes?|neurons?|fibroblasts?|"
+    r"granulocytes?|neutrophils?|eosinophils?|basophils?|progenitors?|precursors?)$",
+    flags=re.I,
+)
+
+
+def _is_single_comma_ontology_entity(line: str) -> bool:
+    """Return True when a comma-containing line is a single canonical ontology label."""
+    if "," not in line:
+        return False
+    cleaned = re.sub(r"^\s*[\d]+[.\)]\s*", "", line.lstrip("\ufeff")).strip()
+    cleaned = re.sub(r"\s+[\u2013\u2014:;]\s+.*$", "", cleaned).strip()
+    raw_parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+    if len(raw_parts) < 2:
+        return False
+    # Cell Ontology comma-joined surface marker phenotypes (e.g. "CD4-positive, alpha-beta T cell")
+    if all(_CELL_SURFACE_MARKER_PREFIX_RE.search(p) for p in raw_parts[:-1]) and _CELL_ONTOLOGY_TAIL_NOUN_RE.search(raw_parts[-1]):
+        return True
+    if len(raw_parts) == 2:
+        right = re.sub(r"\s*[\(\[\{].*?[\)\]\}]", "", raw_parts[1]).strip()
+        if _SINGLE_COMMA_SUBTYPE_MODIFIER_RE.match(right) or _SINGLE_COMMA_INVERTED_MODIFIER_RE.match(right):
+            return True
+    return False
+
+
 def _extract_entities_from_text(text: str) -> List[str]:
     """
     Extract entity names from text, handling various formats.
@@ -127,8 +170,11 @@ def _extract_entities_from_text(text: str) -> List[str]:
         if not line:
             continue
 
-        # Split line by comma if it contains commas
-        parts = [p.strip() for p in line.split(',')]
+        # Split line by comma unless it is a single inverted ontology / CL label
+        if _is_single_comma_ontology_entity(line):
+            parts = [line]
+        else:
+            parts = [p.strip() for p in line.split(',')]
 
         for part in parts:
             if not part:

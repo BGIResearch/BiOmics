@@ -1437,6 +1437,731 @@ def test_supplement_kg_results_r4_no_bogus_disease_or_line_wide_bridges(monkeypa
             ), f"{label}: bogus Disease bridge emitted"
 
 
+def test_dual_entity_grounding_rejects_fake_drug_fake_variant_and_fuzzy_ct_crossmatch(monkeypatch):
+    # 1) Fake drug Zorblaxinib + generic glioblastoma paper returned by ungrounded search -> 0 rows
+    fake_drug_recs = [
+        {
+            "provider": "PubMed",
+            "origin": "web_literature",
+            "external_id": "PMID:990001",
+            "title": "Standard temozolomide and radiation in newly diagnosed glioblastoma",
+            "abstract": "Temozolomide improves survival in glioblastoma multiforme patients.",
+            "pub_year": "2024",
+            "pub_types": ["Journal Article"],
+            "_queried_target": "glioblastoma",
+            "_scope_terms": [],
+        },
+        {
+            "provider": "ClinicalTrials",
+            "origin": "web_clinical_trial",
+            "external_id": "NCT03400124",
+            "title": "Perioperative Antibiotics in Glioblastoma Surgery",
+            "abstract": "Evaluating routine antibiotic prophylaxis during craniotomy for glioblastoma.",
+            "conditions": ["Glioblastoma"],
+            "interventions": ["Antibiotics"],
+            "drug_interventions": ["Antibiotics"],
+            "trial_status": "COMPLETED",
+            "_queried_target": "glioblastoma",
+            "_scope_terms": [],
+        },
+    ]
+    rows_fake, _ = websupplement._records_to_brick_rows(
+        source="Zorblaxinib",
+        source_type="Chemical",
+        source_id_hint="",
+        target_type="Disease",
+        records=fake_drug_recs,
+    )
+    assert rows_fake == []
+
+    # Fuzzy ClinicalTrials "Antibiotics" arm without Amoxicillin mention must also be rejected
+    rows_amox, _ = websupplement._records_to_brick_rows(
+        source="Amoxicillin",
+        source_type="Chemical",
+        source_id_hint="",
+        target_type="Disease",
+        records=fake_drug_recs[1:],
+    )
+    assert rows_amox == []
+
+    # 2) Non-existent mutation BRAF V600Z vs real BRAF V600E paper -> 0 rows for V600Z, >=1 row for V600E
+    v600e_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:990002",
+        "title": "Targeted inhibition of BRAF V600E (p.Val600Glu) in metastatic melanoma",
+        "abstract": "Vemurafenib inhibits BRAF V600E mutant melanoma progression.",
+        "pub_year": "2024",
+        "pub_types": ["Journal Article"],
+        "_queried_target": "melanoma",
+        "_scope_terms": [],
+    }
+    rows_v600z, _ = websupplement._records_to_brick_rows(
+        source="BRAF V600Z",
+        source_type="Mutation",
+        source_id_hint="",
+        target_type="Disease",
+        records=[v600e_rec],
+    )
+    assert rows_v600z == []
+
+    rows_v600e, _ = websupplement._records_to_brick_rows(
+        source="BRAF V600E",
+        source_type="Mutation",
+        source_id_hint="",
+        target_type="Disease",
+        records=[v600e_rec],
+    )
+    assert len(rows_v600e) >= 1
+
+    # 3) _fetch_entity_web_records never sends unquoted bag-of-words queries and logs Stage B empty SERP warnings
+    seen_pubmed_queries = []
+    monkeypatch.setattr(websupplement, "search_pubmed", lambda q, **kw: seen_pubmed_queries.append(q) or [])
+    monkeypatch.setattr(websupplement, "search_europepmc", lambda q, **kw: [])
+    monkeypatch.setattr(websupplement, "search_clinicaltrials", lambda *a, **kw: [])
+    monkeypatch.setattr(websupplement, "search_ddg_lite", lambda q, **kw: [])
+    monkeypatch.setattr(websupplement, "search_bing_web", lambda q, **kw: [])
+
+    warnings_box = []
+    recs_out, errs_out, _ = websupplement._fetch_entity_web_records(
+        "Zorblaxinib",
+        targets=["glioblastoma"],
+        source_type="Chemical",
+        target_type="Disease",
+        relation=None,
+        question=None,
+        providers=["pubmed", "clinicaltrials", "ddg", "bing"],
+        max_results=5,
+        year_from=None,
+        timeout=5.0,
+        proxy_mode="direct",
+        warnings_out=warnings_box,
+    )
+    assert recs_out == []
+    assert errs_out == []
+    assert all('"Zorblaxinib"' in q and '"glioblastoma"' in q for q in seen_pubmed_queries)
+    assert {w["provider"] for w in warnings_box} == {"ddg", "bing"}
+    assert all(w["warning"] == "empty_or_unparseable_serp_response" for w in warnings_box)
+
+
+def test_homonym_gene_disambiguation_blocks_english_words_and_cat_questionnaire_keeps_real_genes():
+    noise_records = [
+        (
+            "IMPACT",
+            "Diabetes Mellitus, Type 2",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88001",
+                "title": "Socioeconomic impact on Diabetes Mellitus, Type 2 outcomes",
+                "abstract": "IMPACT: Glycemic control had a major impact on Type 2 diabetes complications.",
+                "_queried_target": "Diabetes Mellitus, Type 2",
+            },
+        ),
+        (
+            "REST",
+            "heart failure",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88002",
+                "title": "Bed rest versus exercise rehabilitation in chronic heart failure",
+                "abstract": "Prolonged rest did not improve ejection fraction in heart failure patients.",
+                "_queried_target": "heart failure",
+            },
+        ),
+        (
+            "CAT",
+            "chronic obstructive pulmonary disease",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88003",
+                "title": "COPD Assessment Test (CAT) scores predict exacerbation in chronic obstructive pulmonary disease",
+                "abstract": "Patients completed the COPD Assessment Test (CAT) questionnaire at baseline.",
+                "_queried_target": "chronic obstructive pulmonary disease",
+            },
+        ),
+    ]
+    for sym, tgt, rec in noise_records:
+        rows, _ = websupplement._records_to_brick_rows(
+            source=sym,
+            source_type="Gene",
+            source_id_hint="",
+            target_type="Disease",
+            records=[rec],
+        )
+        assert rows == [], f"Expected 0 rows for homonym noise on {sym}, got {rows}"
+
+    real_gene_records = [
+        (
+            "IMPACT",
+            "glioblastoma",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88101",
+                "title": "IMPACT gene overexpression inhibits GCN2 kinase in glioblastoma",
+                "abstract": "High IMPACT mRNA expression promotes survival in glioblastoma cells.",
+                "_queried_target": "glioblastoma",
+            },
+        ),
+        (
+            "REST",
+            "glioblastoma",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88102",
+                "title": "REST transcription factor represses neuronal differentiation in glioblastoma",
+                "abstract": "Silencing of REST protein reduces glioblastoma stemness.",
+                "_queried_target": "glioblastoma",
+            },
+        ),
+        (
+            "CAT",
+            "chronic obstructive pulmonary disease",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88103",
+                "title": "Catalase (CAT) promoter polymorphism is associated with chronic obstructive pulmonary disease",
+                "abstract": "Antioxidant enzyme Catalase (CAT) gene expression is reduced in chronic obstructive pulmonary disease.",
+                "_queried_target": "chronic obstructive pulmonary disease",
+            },
+        ),
+    ]
+    for sym, tgt, rec in real_gene_records:
+        rows, _ = websupplement._records_to_brick_rows(
+            source=sym,
+            source_type="Gene",
+            source_id_hint="",
+            target_type="Disease",
+            records=[rec],
+        )
+        assert len(rows) >= 1, f"Expected real gene paper to pass for {sym}"
+
+
+def test_adverse_toxicity_animal_model_and_lab_vehicle_cautions(monkeypatch):
+    # 1) Pembrolizumab-induced myocarditis -> ADVERSE_OR_TOXICITY (polarity=negative, 0 bridge rows)
+    tox_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:77001",
+        "title": "Pembrolizumab-induced myocarditis: an immune-related adverse event treated with corticosteroids",
+        "abstract": "Fatal pembrolizumab-induced myocarditis occurred after immune checkpoint blockade and was treated with methylprednisolone.",
+        "pub_year": "2024",
+        "pub_types": ["Case Reports"],
+        "_queried_target": "myocarditis",
+        "_scope_terms": [],
+    }
+    tox_rows, _ = websupplement._records_to_brick_rows(
+        source="Pembrolizumab",
+        source_type="Chemical",
+        source_id_hint="MESH:C582435",
+        target_type="Disease",
+        records=[tox_rec],
+    )
+    assert len(tox_rows) == 1
+    assert tox_rows[0]["evidence.polarity"] == "negative"
+    assert "[ADVERSE_OR_TOXICITY]" in tox_rows[0]["path.1.condition"]
+    assert all(r["query.stage"] != "web_bridge" for r in tox_rows)
+
+    # 2) Streptozotocin-induced diabetes model + Puromycin selection + Tamoxifen Cre-ERT2/atg7iKO -> filtered as noise
+    noise_recs = [
+        (
+            "Streptozotocin",
+            "diabetes",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:77002",
+                "title": "Protective effects of curcumin in streptozotocin-induced diabetic rats",
+                "abstract": "Experimental diabetes was induced using streptozotocin-induced diabetic model rats.",
+                "_queried_target": "diabetes",
+            },
+            "[DISEASE_INDUCING_MODEL]",
+        ),
+        (
+            "Puromycin",
+            "breast cancer",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:77003",
+                "title": "CRISPR knockout of YAP1 in breast cancer",
+                "abstract": "Cells were transduced with lentiviral sgRNA and selected with puromycin in breast cancer.",
+                "_queried_target": "breast cancer",
+            },
+            "[EXPERIMENTAL_REAGENT_OR_VEHICLE]",
+        ),
+        (
+            "Tamoxifen",
+            "Alzheimer's disease",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:77004",
+                "title": "Microglial atg7iKO inducible switch in Alzheimer's disease mice",
+                "abstract": "After tamoxifen administration, conditional knock-in allelic switch mice modeled Alzheimer's disease.",
+                "_queried_target": "Alzheimer's disease",
+            },
+            "[REAGENT_INDUCIBLE_SYSTEM]",
+        ),
+    ]
+    for src, tgt, rec, expected_marker in noise_recs:
+        monkeypatch.setattr(websupplement, "_fetch_entity_web_records", lambda *a, _r=rec, **kw: ([dict(_r)], [], {"pubmed": 5}))
+        merged, diag = websupplement.supplement_kg_results(
+            source_entities=[src],
+            kg_df=pd.DataFrame(),
+            target_entities=[tgt],
+            source_entity_type="Chemical",
+            target_entity_type="Disease",
+            web_mode="always",
+            enable_kg_lookup=False,
+        )
+        assert merged.empty, f"Expected noise exclusion for {src} -> {tgt}"
+        assert diag["filtered_noise_count"] == 1
+        assert expected_marker in diag["raw_web_rows"][0]["path.1.condition"]
+
+
+def test_clinical_negation_phrases_and_trial_protocol_only_neutrality():
+    neg1 = websupplement._analyze_text_evidence(
+        "Randomized trial of ivermectin in outpatient COVID-19",
+        "The findings do not support utilizing ivermectin for treatment of mild COVID-19.",
+        source="Ivermectin",
+        target="COVID-19",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert neg1["polarity"] == "negative"
+    assert "NOT_SUPPORTED" in neg1["cautions"]
+
+    neg2 = websupplement._analyze_text_evidence(
+        "Observational cohort of hydroxychloroquine in hospitalized COVID-19",
+        "Hydroxychloroquine administration was not shown to improve intubation-free survival in COVID-19.",
+        source="Hydroxychloroquine",
+        target="COVID-19",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert neg2["polarity"] == "negative"
+    assert "FAILED_ENDPOINT" in neg2["cautions"]
+
+    ct_protocol = {
+        "provider": "ClinicalTrials",
+        "origin": "web_clinical_trial",
+        "external_id": "NCT06123456",
+        "title": "Phase 3 Study of Resmetirom in Patients With NASH",
+        "abstract": "Phase: PHASE3. Status: RECRUITING. Conditions: NASH. Interventions: Resmetirom, Placebo. This trial evaluates Resmetirom in NASH.",
+        "conditions": ["NASH"],
+        "interventions": ["Resmetirom", "Placebo"],
+        "drug_interventions": ["Resmetirom"],
+        "trial_status": "RECRUITING",
+        "has_results": False,
+        "_queried_target": "NASH",
+        "_scope_terms": [],
+    }
+    rows, _ = websupplement._records_to_brick_rows(
+        source="Resmetirom",
+        source_type="Chemical",
+        source_id_hint="",
+        target_type="Disease",
+        records=[ct_protocol],
+    )
+    assert len(rows) == 1
+    assert rows[0]["evidence.polarity"] == "neutral"
+    assert "[TRIAL_PROTOCOL_ONLY]" in rows[0]["path.1.condition"]
+    assert "polarity=neutral" in rows[0]["path.1.condition"]
+    assert float(rows[0]["path.1.relation_confidence"]) <= 0.52
+
+
+def test_open_target_and_web_bridge_purification():
+    # 1) Pathway open target rejects Kidney / Exome / Phenotype and emits 0 paper-title WEB_CTX nodes
+    pathway_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:66001",
+        "title": "Exome sequencing of PKD1 in polycystic kidney cohorts",
+        "abstract": "Whole exome sequencing identified PKD1 variants.",
+        "mesh_terms": [("Kidney", "MESH:D007668"), ("Exome", "MESH:D059472"), ("Phenotype", "MESH:D010641")],
+        "chemicals": [],
+    }
+    assert websupplement._extract_open_targets_from_record(
+        pathway_rec, source="PKD1", target_type="Pathway"
+    ) == []
+
+    # 2) Cell open target with no cell mentions returns [] instead of paper title
+    cell_empty_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:66002",
+        "title": "Genomic landscape of rare sarcomas in 2025",
+        "abstract": "Whole-genome profiling revealed structural rearrangements.",
+        "mesh_terms": [],
+        "chemicals": [],
+    }
+    assert websupplement._extract_open_targets_from_record(
+        cell_empty_rec, source="TP53", target_type="Cell"
+    ) == []
+
+    # 3) Chemical open target rejects proteins / broad classes / placebos while keeping real chemicals
+    chem_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:66003",
+        "title": "SLC30A8 variants and metformin response",
+        "abstract": "SLC30A8 modulates metformin efficacy.",
+        "mesh_terms": [],
+        "chemicals": [
+            ("Zinc Transporter 8", "MESH:C1"),
+            ("Cation Transport Proteins", "MESH:D1"),
+            ("TCF7L2 protein, human", "MESH:C2"),
+            ("Sulfonylurea Compounds", "MESH:D2"),
+            ("Metformin", "MESH:D008687"),
+        ],
+    }
+    chem_targets = websupplement._extract_open_targets_from_record(
+        chem_rec, source="SLC30A8", target_type="Chemical", max_targets=5
+    )
+    assert [t[0] for t in chem_targets] == ["Metformin"]
+
+    # 4) Bridge purification: NaV1.8 -> SCN10A (not NAV1), BRCA1 Protein -> Gene, no MB-231 / CoV-2 / factor-1α / unrequested co-drugs
+    bridge_rec = {
+        "provider": "PubMed",
+        "origin": "web_literature",
+        "external_id": "PMID:66004",
+        "title": "Suzetrigine selective inhibitor of NaV1.8 in MDA-MB-231 and SARS-CoV-2 pain models",
+        "abstract": "Suzetrigine blocks NaV1.8 without altering hypoxia-inducible factor-1α.",
+        "chemicals": [
+            ("BRCA1 Protein", "MESH:C3"),
+            ("Pembrolizumab (200 mg", "MESH:C4"),
+            ("Placebo oral tablet", ""),
+            ("Antineoplastic Agents", "MESH:D3"),
+        ],
+        "mesh_terms": [],
+    }
+    mechs = websupplement._extract_mechanism_entities(
+        bridge_rec,
+        source="Suzetrigine",
+        target="acute pain",
+        source_type="Chemical",
+        max_entities=6,
+    )
+    mech_dict = dict(mechs)
+    assert mech_dict.get("BRCA1") == "Gene"
+    assert mech_dict.get("SCN10A") == "Gene"
+    for forbidden in ("NAV1", "NaV1", "MB-231", "CoV-2", "factor-1α", "Pembrolizumab", "Placebo", "Antineoplastic Agents"):
+        assert forbidden not in mech_dict
+
+
+def test_round2_balanced_parentheses_and_structured_protein_family_rejection():
+    assert websupplement._strip_outer_punct("Lipoprotein(a)") == "Lipoprotein(a)"
+    assert websupplement._strip_outer_punct("(Lipoprotein(a))") == "Lipoprotein(a)"
+    assert websupplement._strip_outer_punct("(+)-JQ1") == "(+)-JQ1"
+    assert websupplement._strip_outer_punct("Poly(I:C)") == "Poly(I:C)"
+    assert websupplement._strip_outer_punct("Benzo[a]pyrene") == "Benzo[a]pyrene"
+    assert websupplement._strip_outer_punct("metformin)") == "metformin"
+    assert websupplement._strip_outer_punct("(metformin") == "metformin"
+
+    for non_chem in (
+        "Lipoprotein(a)",
+        "Apolipoprotein(a)",
+        "NLR Family, Pyrin Domain-Containing 3 Protein",
+        "X-Box Binding Protein 1",
+        "Heterogeneous-Nuclear Ribonucleoprotein K",
+        "Transforming Growth Factor beta",
+        "Proteome",
+        "Phosphoproteins",
+        "Lysophospholipids",
+        "Gasdermins",
+        "Inflammasomes",
+        "Interleukin-1beta",
+        "Interferon Type I",
+    ):
+        cleaned, stype = websupplement._classify_structured_substance(non_chem)
+        assert stype is None, f"Expected non-Chemical rejection for {non_chem!r}, got {(cleaned, stype)!r}"
+        assert cleaned.count("(") == cleaned.count(")")
+
+    # Specific gene-protein entries still resolve to Gene
+    assert websupplement._classify_structured_substance("BRCA1 Protein") == ("BRCA1", "Gene")
+    assert websupplement._classify_structured_substance("TCF7L2 protein, human") == ("TCF7L2", "Gene")
+    # Real drugs still resolve to Chemical
+    assert websupplement._classify_structured_substance("Pelacarsen") == ("Pelacarsen", "Chemical")
+    assert websupplement._classify_structured_substance("Drug: Olpasiran (75 mg)") == ("Olpasiran", "Chemical")
+
+
+def test_round2_homonym_acronyms_and_clinicaltrials_background_chemical_guard():
+    # Non-gene inline expansions, plurals (ACEs/METs), microbiome richness (ACE; Chao1), syndrome diagnosis of WAS, lipid LPA
+    false_gene_cases = [
+        ("ACE", "Adipokines in depressed women", "Adverse childhood experiences (ACE) elevate the risk of major depressive disorder."),
+        ("ACE", "Childhood trauma and depression", "Preventing ACEs and incorporating ACE history into clinical assessment for MDD."),
+        ("ACE", "Gut microbiota in major depression", "Sequencing 16S rRNA gene showed no group differences in richness (ACE; Chao1) in MDD."),
+        ("WAS", "Cohort Study of Classic Wiskott-Aldrich Syndrome Cases", "Thirty-eight boys with a definite diagnosis of WAS were evaluated in the Asthma Research Institute."),
+        ("LPA", "LPAR1 inhibition in fibrosis", "Lysophosphatidic acid (LPA)-mediated activation of LPAR1 drives pulmonary fibrosis."),
+        ("LPA", "Hnrnpk protects against osteoarthritis", "Intra-articular injection of LPA ameliorates cartilage degeneration."),
+        ("MET", "Physical activity and obesity", "Metabolic equivalent of task (MET) and weekly METs inversely correlated with obesity."),
+        ("BAD", "Lacunar stroke outcomes", "Branch atheromatous disease (BAD) was associated with progressive motor deficits in stroke."),
+    ]
+    for sym, title, abstract in false_gene_cases:
+        rec = {"provider": "PubMed", "title": title, "abstract": abstract, "chemicals": [], "mesh_terms": []}
+        assert not websupplement._verify_entity_grounded_in_record(sym, "Gene", rec, role="source"), f"Should reject {sym}: {title}"
+
+    # Genuine molecular ACE / WAS / LPA gene records remain grounded
+    true_gene_cases = [
+        ("ACE", "ACE gene polymorphism in depression", "Angiotensin-converting enzyme (ACE) I/D polymorphism was genotyped in major depressive disorder."),
+        ("WAS", "WAS gene expression in airway inflammation", "WAS protein (WASp) regulates T-cell cytoskeleton signaling in asthma."),
+        ("LPA", "Lipoprotein(a): from Causality to Treatment", "Genetic variants of the LPA gene determine apolipoprotein(a) isoform size."),
+    ]
+    for sym, title, abstract in true_gene_cases:
+        rec = {"provider": "PubMed", "title": title, "abstract": abstract, "chemicals": [], "mesh_terms": []}
+        assert websupplement._verify_entity_grounded_in_record(sym, "Gene", rec, role="source"), f"Should keep {sym}: {title}"
+
+    # ClinicalTrials background-only mention of chemical model/reagent must be rejected when role="source"
+    ct_bg = {
+        "provider": "ClinicalTrials",
+        "origin": "web_clinical_trial",
+        "external_id": "NCT09990001",
+        "title": "The Effect of Gluten-free Diet on Parkinsonism",
+        "abstract": "Investigations focus on gluten-free diet in chronic MPTP-induced mouse model of Parkinson disease.",
+        "conditions": ["Parkinson Disease"],
+        "interventions": ["Gluten-free Diet"],
+        "drug_interventions": [],
+    }
+    assert not websupplement._verify_entity_grounded_in_record("MPTP", "Chemical", ct_bg, role="source")
+
+    # Institutional registry/hospital affiliation must not falsely ground a Disease target when disease is otherwise absent
+    inst_rec = {
+        "provider": "PubMed",
+        "title": "A Cohort Study of 38 Classic Wiskott-Aldrich Syndrome Cases with Six Novel Mutations",
+        "abstract": "Wiskott-Aldrich syndrome (WAS) patients underwent WAS gene analysis at the Immunology, Asthma, and Allergy Research Institute registry in Tehran.",
+        "chemicals": [],
+        "mesh_terms": [],
+    }
+    assert websupplement._verify_entity_grounded_in_record("WAS", "Gene", inst_rec, role="source")
+    assert not websupplement._verify_entity_grounded_in_record("asthma", "Disease", inst_rec, role="target")
+
+
+def test_round2_expanded_toxicity_models_reagents_negations_and_bridges(monkeypatch):
+    # 1) Expanded epidemiological & oncology adverse-event toxicities -> negative + [ADVERSE_OR_TOXICITY]
+    tox_cases = [
+        (
+            "Rofecoxib",
+            "myocardial infarction",
+            "Cardiovascular safety of non-steroidal anti-inflammatory drugs",
+            "Compared with placebo, rofecoxib was associated with the highest risk of myocardial infarction (RR 2.12).",
+        ),
+        (
+            "Rofecoxib",
+            "myocardial infarction",
+            "Myocardial infarction and individual NSAIDs",
+            "Low and high doses of diclofenac and rofecoxib were associated with high risk of AMI.",
+        ),
+        (
+            "Rofecoxib",
+            "myocardial infarction",
+            "Upper GI toxicity of rofecoxib and naproxen",
+            "The incidence of myocardial infarction was lower among patients in the naproxen group than among those in the rofecoxib group.",
+        ),
+        (
+            "Rofecoxib",
+            "myocardial infarction",
+            "The futility of adverse drug event reporting systems for monitoring known safety issues: A case study of myocardial infarction with rofecoxib and other drugs.",
+            "",
+        ),
+        (
+            "Nivolumab",
+            "pneumonitis",
+            "Nivolumab plus ipilimumab versus nivolumab in microsatellite instability-high metastatic colorectal cancer (CheckMate 8HW)",
+            "There were three treatment-related deaths: one event of myocarditis and pneumonitis each in the nivolumab plus ipilimumab group and one pneumonitis event in the nivolumab group.",
+        ),
+        (
+            "Nivolumab",
+            "pneumonitis",
+            "Adjuvant Nivolumab versus Placebo in Urothelial Carcinoma",
+            "Two treatment-related deaths due to pneumonitis were noted in the nivolumab group.",
+        ),
+        (
+            "Clozapine",
+            "agranulocytosis",
+            "Agranulocytosis and clozapine.",
+            "",
+        ),
+        (
+            "Haloperidol",
+            "parkinsonism",
+            "Valproate-induced Periorbital Edema",
+            "When he developed drug-induced parkinsonism, the haloperidol was stopped.",
+        ),
+        (
+            "Haloperidol",
+            "parkinsonism",
+            "Safety of olanzapine",
+            "Clinical safety database included 810 patients treated with haloperidol. Significant adverse events and minimal parkinsonism were noted.",
+        ),
+    ]
+    for src, tgt, title, body in tox_cases:
+        res = websupplement._analyze_text_evidence(
+            title, body, source=src, target=tgt, source_type="Chemical", target_type="Disease"
+        )
+        assert res["polarity"] == "negative", f"Expected negative toxicity polarity for {src} -> {tgt}: {title}"
+        assert "ADVERSE_OR_TOXICITY" in res["cautions"]
+
+    # Therapeutic oncology efficacy with TRAEs in patients with the target cancer MUST remain positive!
+    onc_pos = websupplement._analyze_text_evidence(
+        "First-Line Zongertinib in Advanced HER2-Mutant Non-Small-Cell Lung Cancer",
+        "Zongertinib showed sustained efficacy in previously untreated patients with HER2-mutant NSCLC. Treatment-related adverse events occurred in 65%.",
+        source="Zongertinib",
+        target="non-small cell lung cancer",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert onc_pos["polarity"] == "positive"
+    assert "ADVERSE_OR_TOXICITY" not in onc_pos["cautions"]
+
+    # 2) Expanded animal disease-inducing models (CCl4, LPS, Bleomycin, STZ-hyperglycemia) & Matrigel scaffold -> filtered noise
+    model_reagent_cases = [
+        (
+            "Carbon tetrachloride",
+            "liver fibrosis",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88001",
+                "title": "Mangiferin relieves CCl4-induced liver fibrosis in mice",
+                "abstract": "Mice were treated with carbon tetrachloride (CCl4) via intraperitoneal injection for 4 weeks.",
+                "_queried_target": "liver fibrosis",
+            },
+            "[DISEASE_INDUCING_MODEL]",
+        ),
+        (
+            "Lipopolysaccharide",
+            "sepsis",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88002",
+                "title": "Blood-Brain Barrier Disruption by Lipopolysaccharide and Sepsis-Associated Encephalopathy",
+                "abstract": "Lipopolysaccharide signaling drives experimental sepsis in mice.",
+                "_queried_target": "sepsis",
+            },
+            "[DISEASE_INDUCING_MODEL]",
+        ),
+        (
+            "Bleomycin",
+            "pulmonary fibrosis",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88003",
+                "title": "N-Acetylglucosamine mitigates lung injury and pulmonary fibrosis induced by bleomycin",
+                "abstract": "NAG treatment improves pulmonary function in bleomycin (BLM)-induced lung injury model.",
+                "_queried_target": "pulmonary fibrosis",
+            },
+            "[DISEASE_INDUCING_MODEL]",
+        ),
+        (
+            "Streptozotocin",
+            "non-small cell lung cancer",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88004",
+                "title": "Hyperglycemia promotes K-Ras-induced lung tumorigenesis",
+                "abstract": "Inducible K-Ras NSCLC mouse model was treated with subtoxic doses of streptozotocin (STZ) to induce chronic hyperglycemia.",
+                "_queried_target": "non-small cell lung cancer",
+            },
+            "[DISEASE_INDUCING_MODEL]",
+        ),
+        (
+            "Matrigel",
+            "breast cancer",
+            {
+                "provider": "PubMed",
+                "origin": "web_literature",
+                "external_id": "PMID:88005",
+                "title": "Breast cancer cells and macrophages in a paracrine-juxtacrine loop",
+                "abstract": "Breast cancer organoid spheroid cultures were embedded in Matrigel to assay invasion.",
+                "_queried_target": "breast cancer",
+            },
+            "[EXPERIMENTAL_REAGENT_OR_VEHICLE]",
+        ),
+    ]
+    for src, tgt, rec, marker in model_reagent_cases:
+        monkeypatch.setattr(websupplement, "_fetch_entity_web_records", lambda *a, _r=rec, **kw: ([dict(_r)], [], {"pubmed": 5}))
+        merged, diag = websupplement.supplement_kg_results(
+            source_entities=[src],
+            kg_df=pd.DataFrame(),
+            target_entities=[tgt],
+            source_entity_type="Chemical",
+            target_entity_type="Disease",
+            web_mode="always",
+            enable_kg_lookup=False,
+        )
+        assert merged.empty, f"Expected noise filter for {src} -> {tgt}"
+        assert marker in diag["raw_web_rows"][0]["path.1.condition"]
+
+    # 3) Subtle clinical trial failure / early termination negations
+    semag = websupplement._analyze_text_evidence(
+        "A phase 3 trial of semagacestat for treatment of Alzheimer's disease",
+        "The trial, which was intended to last 76 weeks, was terminated before completion because semagacestat was associated with worse cognitive outcomes and an unfavorable risk-benefit profile.",
+        source="Semagacestat",
+        target="Alzheimer disease",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert semag["polarity"] == "negative"
+    assert "TRIAL_STOPPED" in semag["cautions"]
+
+    # 4) Bridge hygiene: reject FIRE-3, VX-770, ligand-1, trophoblast cell-surface antigen 2 slice, and strip "additional " from pathway
+    mech_rec = {
+        "provider": "PubMed",
+        "title": "Datopotamab deruxtecan targets trophoblast cell-surface antigen 2 in FIRE-3 and VX-770 cohorts",
+        "abstract": "Programmed death-ligand-1 and additional RAS pathway signaling were profiled with TACSTD2.",
+        "chemicals": [("TACSTD2 protein, human", "MESH:C9")],
+        "mesh_terms": [("Antigens, Neoplasm", "MESH:D000951")],
+    }
+    mechs = websupplement._extract_mechanism_entities(
+        mech_rec,
+        source="Datopotamab deruxtecan",
+        target="breast cancer",
+        source_type="Chemical",
+        target_type="Disease",
+        max_entities=6,
+    )
+    mdict = dict(mechs)
+    assert mdict.get("TACSTD2") == "Gene"
+    assert mdict.get("RAS pathway") == "Pathway"
+    for bad in ("FIRE-3", "VX-770", "ligand-1", "trophoblast cell", "additional RAS pathway", "Antigens, Neoplasm"):
+        assert bad not in mdict
+
+    # 5) Open-target hygiene: rodent Title-case Gsdmd(-/-), no "Apoptosis Regulatory Proteins" Pathway, no leading "and " in Disease
+    gsdmd_rec = {
+        "provider": "PubMed",
+        "title": "Caspase-11 cleaves gasdermin D for non-canonical inflammasome signalling",
+        "abstract": "Macrophages from Gsdmd(-/-) mice exhibit defective pyroptosis.",
+        "mesh_terms": [("Apoptosis Regulatory Proteins", "MESH:D051057"), ("Apoptosis", "MESH:D017209")],
+        "chemicals": [],
+    }
+    assert websupplement._verify_entity_grounded_in_record("GSDMD", "Gene", gsdmd_rec, role="source")
+    gsdmd_open = websupplement._extract_open_targets_from_record(gsdmd_rec, source="GSDMD", target_type="Pathway", max_targets=3)
+    assert [t[0].casefold() for t in gsdmd_open] == ["pyroptosis"]
+
+    dato_rec = {
+        "provider": "PubMed",
+        "title": "Datopotamab deruxtecan in Hormone Receptor-Positive and Triple-Negative Breast Cancer",
+        "abstract": "Dato-DXd demonstrated antitumor activity in triple-negative breast cancer.",
+        "mesh_terms": [("Breast Neoplasms", "MESH:D001943"), ("Antigens, Neoplasm", "MESH:D000951")],
+        "chemicals": [],
+    }
+    dato_open = websupplement._extract_open_targets_from_record(dato_rec, source="Datopotamab deruxtecan", target_type="Disease", max_targets=3)
+    assert dato_open and all(not t[0].lower().startswith("and ") for t in dato_open)
+    assert any("triple-negative breast cancer" == t[0].casefold() for t in dato_open)
+
+
+
+
+
 
 
 

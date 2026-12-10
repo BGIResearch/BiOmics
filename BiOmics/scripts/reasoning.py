@@ -42,6 +42,7 @@ try:
         _greek_ascii,
         entity_match_variants,
         is_negative_polarity_row,
+        is_neutral_polarity_row,
         is_noise_evidence_row,
         normalize_entity_key,
     )
@@ -64,7 +65,15 @@ except Exception:  # pragma: no cover
             str(getter(k, "") or "")
             for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
         ).casefold()
-        return any(tok in cond for tok in ("retracted", "reagent_inducible_system"))
+        return any(
+            tok in cond
+            for tok in (
+                "retracted",
+                "reagent_inducible_system",
+                "disease_inducing_model",
+                "experimental_reagent_or_vehicle",
+            )
+        )
 
     def is_negative_polarity_row(row_or_mapping):
         if row_or_mapping is None:
@@ -88,6 +97,7 @@ except Exception:  # pragma: no cover
                 "not_associated",
                 "failed_endpoint",
                 "lack_of_efficacy",
+                "adverse_or_toxicity",
                 "trial_terminated",
                 "trial_withdrawn",
                 "trial_stopped",
@@ -101,6 +111,20 @@ except Exception:  # pragma: no cover
                 cond,
             )
         )
+
+    def is_neutral_polarity_row(row_or_mapping):
+        if row_or_mapping is None:
+            return False
+        getter = row_or_mapping.get if hasattr(row_or_mapping, "get") else lambda k, d=None: getattr(row_or_mapping, k, d)
+        for key in ("evidence.polarity", "evidence_polarity", "polarity"):
+            val = str(getter(key, "") or "").strip().casefold()
+            if val == "neutral":
+                return True
+        cond = " ".join(
+            str(getter(k, "") or "")
+            for k in ("condition", "path.1.condition", "path.3.condition", "path.5.condition", "cautions")
+        ).casefold()
+        return bool(re.search(r"\bpolarity\s*=\s*neutral\b", cond) or "trial_protocol_only" in cond)
 
 
 def _contract_value(contract, key, default=None):
@@ -851,7 +875,15 @@ def _noise_reason(row):
     noise_detected = is_noise_evidence_row(row)
     if not noise_detected and ev_cautions:
         caution_tokens = {tok.strip() for tok in ev_cautions.split(";") if tok.strip()}
-        noise_detected = bool(caution_tokens & {"RETRACTED", "REAGENT_INDUCIBLE_SYSTEM"})
+        noise_detected = bool(
+            caution_tokens
+            & {
+                "RETRACTED",
+                "REAGENT_INDUCIBLE_SYSTEM",
+                "DISEASE_INDUCING_MODEL",
+                "EXPERIMENTAL_REAGENT_OR_VEHICLE",
+            }
+        )
     if not noise_detected:
         return ""
     parts = [
@@ -864,6 +896,10 @@ def _noise_reason(row):
         return "retracted"
     if "reagent_inducible_system" in cond_text:
         return "reagent_inducible_system"
+    if "disease_inducing_model" in cond_text:
+        return "disease_inducing_model"
+    if "experimental_reagent_or_vehicle" in cond_text:
+        return "experimental_reagent_or_vehicle"
     return "noise"
 
 
@@ -1095,6 +1131,8 @@ def _normalize_polarity_value(value):
     low = text.casefold()
     if low in {"negative", "neg", "-1", "false", "contradict"}:
         return "negative"
+    if low in {"neutral", "protocol_only", "0"}:
+        return "neutral"
     if low in {"positive", "pos", "1", "true", "support"}:
         return "positive"
     return ""
@@ -1495,6 +1533,12 @@ def cmd_packet(args):
         weak_evidence_policy=args.weak_evidence_policy,
         max_candidate_rows=args.max_candidate_rows,
         schema_file=args.kg_schema,
+        candidate_stage_policy=getattr(args, "candidate_stage_policy", "target_retained_only"),
+        kg_relation_policy=getattr(args, "kg_relation_policy", "curated_preferred"),
+        task_type=getattr(args, "task_type", ""),
+        allow_weak_final_types=getattr(args, "allow_weak_final_types", "factoid,list"),
+        co_mentioned_max_share=getattr(args, "co_mentioned_max_share", 0.15),
+        co_mentioned_max_rows_per_question=getattr(args, "co_mentioned_max_rows_per_question", 3),
     )
     if args.format == "prompt":
         text = render_prompt_evidence(packet, max_rows=args.max_rows)
@@ -2293,6 +2337,7 @@ NEGATIVE_EVIDENCE_PATTERNS = [
     r"\bno_effect_or_association\b",
     r"\bfailed_endpoint\b",
     r"\black_of_efficacy\b",
+    r"\badverse_or_toxicity\b",
     r"\bpolarity\s*=\s*negative\b",
     r"\bnot related\b",
     r"\bnot correlated\b",
@@ -2305,8 +2350,14 @@ NEGATIVE_EVIDENCE_PATTERNS = [
     r"\bretract(?:ed|ion)\b",
     r"\bexpression_of_concern\b",
     r"\btrial_(?:terminated|withdrawn|stopped|suspended)\b",
-    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect)\b",
-    r"\bdo(?:es)? not support (?:the )?(?:use|clinical use|efficacy)\b",
+    r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect|improvement)\b",
+    r"\bdo(?:es)? not support (?:the )?(?:use|clinical use|efficacy|utiliz\w*|administ\w*|prescrib\w*|combin\w*|treat\w*|adding|continu\w*)\b",
+    r"\b(?:was|were) not shown to (?:improve|prolong|extend|increase|reduce|prevent|benefit|enhance)\b",
+    r"\bdid not (?:significantly )?(?:improve|prolong|extend|reduce|prevent|shorten|demonstrate efficacy)\b",
+    r"\bdid not result in (?:a )?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b",
+    r"\b(?:associated with|resulted in|caused) (?:poorer|worse|worsened|worsening|inferior) (?:[a-z-]+ ){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b",
+    r"\bunfavorable risk[- ]benefit\b",
+    r"\b(?:trials?|studies|study)\b[^.;]{0,90}\b(?:was|were) (?:terminated|withdrawn|halted|stopped(?: early)?|discontinued early)\b",
     r"(?<![A-Za-z0-9_-])(?<!non )(?<!non_)(?<!no )(?<!not )(?<!without )antagonis(?:m|tic)\b",
 ]
 
@@ -2359,6 +2410,8 @@ def infer_polarity(row):
     haystack = re.sub(r"[ \t]+", " ", haystack)
     if any(re.search(pattern, haystack) for pattern in NEGATIVE_EVIDENCE_PATTERNS):
         return "negative"
+    if "neutral" in explicit_polarities or is_neutral_polarity_row(row):
+        return "neutral"
     if "positive" in explicit_polarities:
         return "positive"
     return "positive"
@@ -2426,6 +2479,8 @@ def score_evidence_df(evidence):
                 cap = 0.50
             else:
                 cap = 1.0
+            if polarity == "neutral":
+                cap = min(cap, 0.25)
             score = min(raw_score, cap)
         effect_direction = infer_effect_direction(row)
         confidence_scores.append(confidence)
@@ -3278,7 +3333,33 @@ def build_parser():
     packet.add_argument("--scope-match", choices=["any", "all"], default="any")
     packet.add_argument("--candidate-term", action="append", help="Candidate anchor term; may be repeated")
     packet.add_argument("--candidate-side", choices=["source", "target", "either"], default="target")
-    packet.add_argument("--weak-evidence-policy", choices=["context_only", "allow_weak_candidates"], default="context_only")
+    packet.add_argument(
+        "--kg-relation-policy",
+        choices=[
+            "curated_preferred",
+            "curated_only",
+            "no_co_mentioned",
+            "p2_current",
+            "p2_no_co_mentioned",
+            "p2_curated_only",
+            "p2_curated_preferred_snippet",
+        ],
+        default="curated_preferred",
+    )
+    packet.add_argument(
+        "--weak-evidence-policy",
+        choices=["snippet_supported", "context_only", "allow_weak_candidates", "include", "drop"],
+        default="snippet_supported",
+    )
+    packet.add_argument(
+        "--candidate-stage-policy",
+        choices=["target_retained_only", "any"],
+        default="target_retained_only",
+    )
+    packet.add_argument("--task-type", default="")
+    packet.add_argument("--allow-weak-final-types", default="factoid,list")
+    packet.add_argument("--co-mentioned-max-share", type=float, default=0.15)
+    packet.add_argument("--co-mentioned-max-rows-per-question", type=int, default=3)
     packet.add_argument("--max-candidate-rows", type=int)
     packet.add_argument("--kg-schema")
     packet.add_argument("--max-rows", type=int, default=12, help="Maximum strong rows for prompt rendering")

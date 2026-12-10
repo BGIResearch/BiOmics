@@ -1436,6 +1436,8 @@ def _row_evidence_quality(row):
     relation_weight = RELATION_QUALITY_WEIGHTS.get(relation, 0.5)
     if _is_weak_row(row):
         relation_weight = min(relation_weight, 0.35)
+    if hasattr(entity_align, "is_neutral_polarity_row") and entity_align.is_neutral_polarity_row(row):
+        relation_weight = min(relation_weight, 0.10)
     confidence = _bounded_score(row.get("path.1.relation_confidence"), 0.5)
     source_weight = source_quality_weight(row.get("path.1.info_source"))
     return relation_weight * (0.5 + 0.5 * confidence) * source_weight

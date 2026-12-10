@@ -917,3 +917,104 @@ def test_lowercase_unbracketed_antagonistic_on_kg_blocked_but_negation_guards_al
         cls_res = classify_evidence_row(allowed_row, expected_answer_type="Disease")
         assert cls_res["evidence_tier"] == "E3", f"expected E3 for {safe_cond!r}, got {cls_res}"
         assert cls_res["candidate_eligible"] is True
+
+
+def test_reason_packet_cli_supports_snippet_supported_target_retained_and_neutral_protocol(tmp_path):
+    import reasoning
+
+    path = tmp_path / "fused_units.csv"
+    pd.DataFrame(
+        [
+            # 1) Broad fallback_drop_target KG row for an unrequested tapeworm disease -> must land in background (E0), NOT E3
+            {
+                "path.0.name": "Niclosamide",
+                "path.0.type": "Chemical",
+                "path.1.relation": "pharmaco_effect_on",
+                "path.1.info_source": "['DrugCentral']",
+                "path.1.original_relation": "Niclosamide treats Taenia saginata infection.",
+                "path.2.name": "Taenia saginata infection",
+                "path.2.type": "Disease",
+                "query.stage": "fallback_drop_target",
+                "evidence.origin": "kg",
+            },
+            # 2) Positive verified Web literature row -> E2 snippet_supported_weak
+            {
+                "path.0.name": "Niclosamide",
+                "path.0.type": "Chemical",
+                "path.1.relation": "co_mentioned",
+                "path.1.info_source": "['WebSearch:PubMed']",
+                "path.1.condition": "2025; iScience",
+                "path.1.original_relation": "Niclosamide inhibits pancreatic cancer growth in xenografts. [PMID:41403839]",
+                "path.2.name": "pancreatic cancer",
+                "path.2.type": "Disease",
+                "query.stage": "web_supplement",
+                "evidence.origin": "web_literature",
+                "evidence.polarity": "positive",
+            },
+            # 3) ClinicalTrials protocol-only row -> E1 weak_trace (neutral), never E2
+            {
+                "path.0.name": "Niclosamide",
+                "path.0.type": "Chemical",
+                "path.1.relation": "co_mentioned",
+                "path.1.info_source": "['WebSearch:ClinicalTrials']",
+                "path.1.condition": "[TRIAL_PROTOCOL_ONLY]; 2024; polarity=neutral",
+                "path.1.original_relation": "Phase 2 trial evaluating Niclosamide in pancreatic cancer. [NCT05999999]",
+                "path.2.name": "pancreatic cancer",
+                "path.2.type": "Disease",
+                "query.stage": "web_supplement",
+                "evidence.origin": "web_clinical_trial",
+                "evidence.polarity": "neutral",
+            },
+            # 4) Adverse toxicity row -> E1 weak_trace (negative), never E2
+            {
+                "path.0.name": "Pembrolizumab",
+                "path.0.type": "Chemical",
+                "path.1.relation": "co_mentioned",
+                "path.1.info_source": "['WebSearch:PubMed']",
+                "path.1.condition": "[ADVERSE_OR_TOXICITY]; 2024; polarity=negative",
+                "path.1.original_relation": "Pembrolizumab-induced myocarditis associated with checkpoint blockade.",
+                "path.2.name": "myocarditis",
+                "path.2.type": "Disease",
+                "query.stage": "web_supplement",
+                "evidence.origin": "web_literature",
+                "evidence.polarity": "negative",
+            },
+        ]
+    ).to_csv(path, index=False)
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "reasoning.py"),
+            "packet",
+            "-i",
+            str(path),
+            "--expected-answer-type",
+            "Disease",
+            "--weak-evidence-policy",
+            "snippet_supported",
+            "--task-type",
+            "list",
+        ],
+        cwd=str(ROOT),
+        text=True,
+        check=True,
+        capture_output=True,
+    )
+    packet = json.loads(result.stdout)
+    assert packet["strong_curated"] == []
+    assert len(packet["background"]) == 1
+    assert packet["background"][0]["target"] == "Taenia saginata infection"
+    assert len(packet["snippet_supported_weak"]) == 1
+    assert packet["snippet_supported_weak"][0]["target"] == "pancreatic cancer"
+    assert len(packet["weak_trace"]) == 2
+    assert all(not r["candidate_eligible"] for r in packet["weak_trace"])
+
+    units = reasoning.normalize_evidence_df(pd.read_csv(path))
+    scored = reasoning.score_evidence_df(units)
+    pol_by_info = dict(zip(scored["info_source"], scored["evidence_polarity"]))
+    assert pol_by_info["['WebSearch:ClinicalTrials']"] == "neutral"
+    assert pol_by_info["['WebSearch:PubMed']"] in {"positive", "negative"}
+    agg = reasoning._aggregate_scored(scored[scored["target"] == "pancreatic cancer"], "target")
+    assert int(agg.iloc[0]["positive_count"]) == 1
+
