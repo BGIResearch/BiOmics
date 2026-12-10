@@ -2353,7 +2353,7 @@ NEGATIVE_EVIDENCE_PATTERNS = [
     r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect|improvement)\b",
     r"\bdo(?:es)? not support (?:the )?(?:use|clinical use|efficacy|utiliz\w*|administ\w*|prescrib\w*|combin\w*|treat\w*|adding|continu\w*)\b",
     r"\b(?:was|were) not shown to (?:improve|prolong|extend|increase|reduce|prevent|benefit|enhance)\b",
-    r"\bdid not (?:significantly )?(?:improve|prolong|extend|reduce|prevent|shorten|demonstrate efficacy)\b",
+    r"\bdid not (?:significantly )?(?:improve|prolong|extend|reduce|prevent|shorten|increase|confer|yield|provide|demonstrate efficacy)\b",
     r"\bdid not result in (?:a )?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b",
     r"\b(?:associated with|resulted in|caused) (?:poorer|worse|worsened|worsening|inferior) (?:[a-z-]+ ){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b",
     r"\bunfavorable risk[- ]benefit\b",
@@ -2408,7 +2408,24 @@ def infer_polarity(row):
     )
     haystack = " ".join(part for part in haystack_parts if part).casefold()
     haystack = re.sub(r"[ \t]+", " ", haystack)
-    if any(re.search(pattern, haystack) for pattern in NEGATIVE_EVIDENCE_PATTERNS):
+    src_text = _clean_scalar_or_list_text(getter("source") or getter("path.0.name")).casefold()
+    clauses = [
+        c.strip()
+        for c in re.split(r";\s*|\s*,\s*(?:whereas|while|although|though|however|but)\b|\b(?:whereas|while|however)\b", haystack)
+        if c and c.strip()
+    ] or [haystack]
+    for pattern in NEGATIVE_EVIDENCE_PATTERNS:
+        if not re.search(pattern, haystack):
+            continue
+        matching_clauses = [c for c in clauses if re.search(pattern, c)] or [haystack]
+        is_assoc_clause_only = all(
+            re.search(r"\b(?:not\s+(?:significantly\s+)?(?:associated|related|correlated)|no\s+(?:significant\s+)?association)\b", c)
+            and not re.search(r"\b(?:no_effect_or_association|not_associated|failed_endpoint|lack_of_efficacy|not_supported)\b", c)
+            for c in matching_clauses
+        )
+        if is_assoc_clause_only and src_text:
+            if not any(src_text in c for c in matching_clauses):
+                continue
         return "negative"
     if "neutral" in explicit_polarities or is_neutral_polarity_row(row):
         return "neutral"

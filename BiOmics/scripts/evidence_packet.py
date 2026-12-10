@@ -210,7 +210,7 @@ SNIPPET_NEGATION_PATTERNS = (
     r"\bno\s+(?:significant\s+)?(?:survival\s+)?(?:association|benefit|advantage|efficacy|effect|improvement)\b",
     r"\bdo(?:es)?\s+not\s+support\s+(?:the\s+)?(?:use|clinical\s+use|efficacy|utiliz\w*|administ\w*|prescrib\w*|combin\w*|treat\w*|adding|continu\w*)\b",
     r"\b(?:was|were)\s+not\s+shown\s+to\s+(?:improve|prolong|extend|increase|reduce|prevent|benefit|enhance)\b",
-    r"\bdid\s+not\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|prevent|shorten|demonstrate\s+efficacy)\b",
+    r"\bdid\s+not\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|prevent|shorten|increase|confer|yield|provide|demonstrate\s+efficacy)\b",
     r"\bdid\s+not\s+result\s+in\s+(?:a\s+)?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b",
     r"\b(?:associated\s+with|resulted\s+in|caused)\s+(?:poorer|worse|worsened|worsening|inferior)\s+(?:[a-z-]+\s+){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b",
     r"\bunfavorable\s+risk[- ]benefit\b",

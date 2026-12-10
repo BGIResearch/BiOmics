@@ -131,9 +131,9 @@ NEGATIVE_OR_CAUTION_PATTERNS: List[Tuple[str, str]] = [
     (r"\bshowed\s+no\s+(?:statistically\s+)?(?:significant\s+)?(?:improvement|benefit|efficacy|advantage|difference|effect|reduction|activity)\b", "NO_EFFECT_OR_ASSOCIATION"),
     (r"\bdo(?:es)?\s+not\s+support\s+(?:[a-z]+ing\b|(?:the\s+)?(?:use|clinical\s+use|routine\s+use|efficacy|utilization|administration|treatment))\b", "NOT_SUPPORTED"),
     (r"\bnot\s+(?:statistically\s+)?(?:significantly\s+)?(?:associated|related|correlated|effective|beneficial)\b", "NOT_ASSOCIATED"),
-    (r"\bfailed\s+to\s+(?:show|demonstrate|improve|inhibit|achieve|reach|extend|prolong|meet|reduce)\b", "FAILED_ENDPOINT"),
-    (r"\b(?:was|were|is|are)\s+not\s+shown\s+to\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|inhibit|benefit|prevent|increase|decrease)\b", "FAILED_ENDPOINT"),
-    (r"\bdid\s+not\s+(?:statistically\s+)?(?:significantly\s+)?(?:improve|prolong|extend|reduce|benefit|prevent|achieve|meet|reach|demonstrate|show|shorten)\b", "FAILED_ENDPOINT"),
+    (r"\bfailed\s+to\s+(?:show|demonstrate|improve|inhibit|achieve|reach|extend|prolong|meet|reduce|increase|confer|yield|provide)\b", "FAILED_ENDPOINT"),
+    (r"\b(?:was|were|is|are)\s+not\s+shown\s+to\s+(?:significantly\s+)?(?:improve|prolong|extend|reduce|inhibit|benefit|prevent|increase|decrease|confer)\b", "FAILED_ENDPOINT"),
+    (r"\bdid\s+not\s+(?:statistically\s+)?(?:significantly\s+)?(?:improve|prolong|extend|reduce|benefit|prevent|achieve|meet|reach|demonstrate|show|shorten|increase|confer|yield|provide)\b", "FAILED_ENDPOINT"),
     (r"\bdid\s+not\s+result\s+in\s+(?:a\s+)?(?:lower|higher|better|greater|improved|faster|shorter|significant)\b", "FAILED_ENDPOINT"),
     (r"\b(?:associated\s+with|resulted\s+in|caused)\s+(?:poorer|worse|worsened|worsening|inferior)\s+(?:[a-z-]+\s+){0,3}(?:outcomes?|cognition|cognitive|functioning|survival)\b", "FAILED_ENDPOINT"),
     (r"\black(?:ed|s)?\s+of\s+(?:efficacy|association|activity|benefit|improvement)\b", "LACK_OF_EFFICACY"),
@@ -1243,6 +1243,75 @@ def _analyze_text_evidence(
     scope_list = list(scope_terms or [])
     negative_sentences: List[Tuple[float, str, List[str]]] = []
 
+    st_canon = entity_align.canonicalize_entity_type(source_type) if source_type else ""
+    _clause_split_re = re.compile(
+        r";\s*|\s*,\s*(?:whereas|while|although|though|however|but)\b|\b(?:whereas|while|however)\b",
+        flags=re.I,
+    )
+    _chem_anaphora_re = re.compile(
+        r"\b(?:treatment|therapy|administration|infusion|dosing|regimen|intervention|exposure|drug|agent|medication|compound|monotherapy|combination|clinical\s+use|routine\s+use)\b",
+        flags=re.I,
+    )
+    _gene_anaphora_re = re.compile(
+        r"\b(?:the|this)\s+(?:gene|protein|variant|polymorphism|mutation|snp|allele|genotype|locus)\b",
+        flags=re.I,
+    )
+    _clinical_outcome_anaphora_re = re.compile(
+        r"\b(?:treatment|therapy|administration|infusion|dosing|regimen|intervention|combination|monotherapy|drug|agent|medication|compound|"
+        r"clinical\s+use|routine\s+use|survival\s+(?:benefit|advantage)|overall\s+survival|progression-free\s+survival|"
+        r"primary\s+endpoint|secondary\s+endpoint|efficacy|placebo|between\s+(?:the\s+)?(?:two\s+|treatment\s+)?(?:groups|arms))\b",
+        flags=re.I,
+    )
+    _generic_assoc_neg_re = re.compile(
+        r"\bnot\s+(?:statistically\s+)?(?:significantly\s+)?(?:associated|related|correlated)\b"
+        r"|\bno\s+(?:statistically\s+)?(?:significant\s+)?association\b"
+        r"|\black(?:ed|s)?\s+of\s+association\b",
+        flags=re.I,
+    )
+    _other_covariate_subj_re = re.compile(
+        r"\b(?:age|sex|gender|race|ethnicity|bmi|body\s+mass\s+index|smoking)\b[^,;]{0,25}"
+        r"\b(?:did\s+not|was\s+not|were\s+not|showed\s+no|failed\s+to)\b",
+        flags=re.I,
+    )
+
+    def _clause_negation_applies(clause: str, label: str, *, full_sent: str) -> bool:
+        if label in {"RETRACTED", "EXPRESSION_OF_CONCERN", "TRIAL_STOPPED"}:
+            return True
+        if _matches_src(clause):
+            return True
+        if label == "NOT_SUPPORTED":
+            return bool(
+                not target
+                or _matches_tgt(full_sent)
+                or re.search(r"\b(?:use|clinical\s+use|routine\s+use|treatment|therapy|administration|utilization)\b", clause, flags=re.I)
+            )
+        # Generic association negations ("metabolic/mTOR alterations were not associated with glioma classification")
+        # must mention the queried source (checked above) or an explicit anaphoric reference to the queried entity.
+        if label == "NOT_ASSOCIATED" or (label in {"NO_EFFECT_OR_ASSOCIATION", "LACK_OF_EFFICACY"} and _generic_assoc_neg_re.search(clause)):
+            if re.search(r"\bnot\s+(?:statistically\s+)?(?:significantly\s+)?(?:effective|beneficial)\b", clause, flags=re.I):
+                return bool(_chem_anaphora_re.search(clause) or _clinical_outcome_anaphora_re.search(clause))
+            if st_canon in {"Gene", "Protein", "Mutation"}:
+                return bool(_gene_anaphora_re.search(clause))
+            return bool(_chem_anaphora_re.search(clause))
+        if label == "ANTAGONISTIC":
+            return False
+        if _other_covariate_subj_re.search(clause):
+            return False
+        return bool(_clinical_outcome_anaphora_re.search(clause))
+
+    def _collect_applicable_cautions(sent: str) -> List[str]:
+        found: List[str] = []
+        if not sent:
+            return found
+        clauses = [c.strip() for c in _clause_split_re.split(sent) if c and c.strip()] or [sent]
+        for pat, label in NEGATIVE_OR_CAUTION_PATTERNS:
+            if label in found or not re.search(pat, sent, flags=re.I):
+                continue
+            matching_clauses = [c for c in clauses if re.search(pat, c, flags=re.I)] or [sent]
+            if any(_clause_negation_applies(c, label, full_sent=sent) for c in matching_clauses):
+                found.append(label)
+        return found
+
     for idx, sent in enumerate(sentences):
         score = 0.0
         src_hit = _matches_src(sent)
@@ -1256,10 +1325,7 @@ def _analyze_text_evidence(
                 score += 1.2
         if POSITIVE_CUE_RE.search(sent):
             score += 2.0
-        sent_cautions: List[str] = []
-        for pat, label in NEGATIVE_OR_CAUTION_PATTERNS:
-            if re.search(pat, sent, flags=re.I) and label not in sent_cautions:
-                sent_cautions.append(label)
+        sent_cautions = _collect_applicable_cautions(sent)
         if sent_cautions:
             score += 2.5
             # Track negative/conclusion sentences mentioning source, target, or explicit conclusions
@@ -1316,9 +1382,10 @@ def _analyze_text_evidence(
         best_sentence = best_sentence[:457].rstrip() + "..."
 
     inspect_window = f"{clean_title} {best_sentence}"
-    for pat, label in NEGATIVE_OR_CAUTION_PATTERNS:
-        if re.search(pat, inspect_window, flags=re.I) and label not in cautions:
-            cautions.append(label)
+    for seg in (clean_title, best_sentence):
+        for label in _collect_applicable_cautions(seg):
+            if label not in cautions:
+                cautions.append(label)
 
     inferred_relation = "co_mentioned"
     if "ADVERSE_OR_TOXICITY" in cautions:

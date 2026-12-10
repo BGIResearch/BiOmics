@@ -2159,6 +2159,55 @@ def test_round2_expanded_toxicity_models_reagents_negations_and_bridges(monkeypa
     assert any("triple-negative breast cancer" == t[0].casefold() for t in dato_open)
 
 
+def test_queried_entity_scoped_generic_negation_and_survival_negation():
+    # 1) Unrelated biomarker/covariate "not associated" sentence must NOT flip drug efficacy to negative
+    cov_pos = websupplement._analyze_text_evidence(
+        "Doxycycline inhibits glioblastoma stem cell proliferation",
+        (
+            "Doxycycline significantly suppressed glioblastoma tumor growth and metabolic reprogramming. "
+            "Metabolic/mTOR alterations were not associated with glioma classification."
+        ),
+        source="Doxycycline",
+        target="glioblastoma",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert cov_pos["polarity"] == "positive"
+    assert "NOT_ASSOCIATED" not in cov_pos["cautions"]
+    assert "NO_EFFECT_OR_ASSOCIATION" not in cov_pos["cautions"]
+
+    # Compound contrast sentence in a single sentence: mTOR not associated, whereas doxycycline suppressed tumor
+    contrast_pos = websupplement._analyze_text_evidence(
+        "Doxycycline in glioblastoma",
+        "Metabolic/mTOR alterations were not associated with glioblastoma classification, whereas doxycycline inhibited glioblastoma proliferation.",
+        source="Doxycycline",
+        target="glioblastoma",
+        source_type="Chemical",
+        target_type="Disease",
+    )
+    assert contrast_pos["polarity"] == "positive"
+    assert contrast_pos["cautions"] == []
+
+    # 2) Explicit queried-drug survival / association negations MUST be negative
+    for neg_body, expected_label in (
+        ("Doxycycline did not improve survival in patients with glioblastoma.", "FAILED_ENDPOINT"),
+        ("Doxycycline did not prolong overall survival compared with control.", "FAILED_ENDPOINT"),
+        ("Doxycycline exposure was not associated with glioblastoma survival.", "NOT_ASSOCIATED"),
+        ("Treatment did not improve progression-free survival in glioblastoma.", "FAILED_ENDPOINT"),
+    ):
+        res = websupplement._analyze_text_evidence(
+            "Clinical evaluation of doxycycline in glioblastoma",
+            neg_body,
+            source="Doxycycline",
+            target="glioblastoma",
+            source_type="Chemical",
+            target_type="Disease",
+        )
+        assert res["polarity"] == "negative", f"Expected negative for {neg_body!r}"
+        assert expected_label in res["cautions"]
+
+
+
 
 
 

@@ -1,6 +1,7 @@
 import ast
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -247,10 +248,24 @@ def test_validation_uses_stable_ids_not_matching_labels(tmp_path):
     assert bool(identity.loc[1, "stable_id_hit"])
 
 
+def _extract_rk_inputs_from_commands(commands_text: str):
+    inputs = set()
+    for raw_line in commands_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = shlex.split(line, posix=True)
+        if tokens[:2] == ["brick", "rk"] and "-i" in tokens:
+            idx = tokens.index("-i")
+            if idx + 1 < len(tokens):
+                inputs.add(Path(tokens[idx + 1]))
+    return inputs
+
+
 def test_workflow_rank_is_separate_complete_and_post_freeze(tmp_path):
     genes = tmp_path / "genes.txt"
     genes.write_text("TP53\nEGFR\n", encoding="utf-8")
-    output = tmp_path / "workflow"
+    output = tmp_path / "work flow"
     _run(
         SCRIPTS / "workflow.py",
         "drug",
@@ -266,9 +281,14 @@ def test_workflow_rank_is_separate_complete_and_post_freeze(tmp_path):
         output,
     )
     commands = (output / "commands.sh").read_text(encoding="utf-8")
-    assert f'brick rk -i {output / "query_chemical.csv"}' in commands
-    assert f'brick rk -i {output / "query_disease.csv"}' in commands
-    assert f'brick rk -i {output / "combined_query.csv"}' not in commands
+    rk_inputs = _extract_rk_inputs_from_commands(commands)
+    assert (output / "query_chemical.csv") in rk_inputs
+    assert (output / "query_disease.csv") in rk_inputs
+    assert (output / "combined_query.csv") not in rk_inputs
+    # Also verify Windows backslash quoted path parsing compatibility
+    win_quoted = "brick rk -i 'C:\\Users\\test\\workflow\\query_chemical.csv' -o 'C:\\Users\\test\\workflow\\ranked.csv'"
+    win_tokens = shlex.split(win_quoted, posix=True)
+    assert win_tokens[win_tokens.index("-i") + 1] == "C:\\Users\\test\\workflow\\query_chemical.csv"
     assert "brick drug scope" in commands
     assert "brick drug extract" in commands
     assert "brick drug freeze" in commands
