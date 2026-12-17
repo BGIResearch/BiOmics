@@ -104,6 +104,14 @@ def test_normalize_entity_key_and_entity_match_variants():
     kras_variants = entity_align.entity_match_variants("KRAS")
     assert kras_variants == ["kras"]
 
+    # Possessive apostrophe-s normalization ("Alzheimer's disease" <-> "alzheimer disease")
+    ad_poss = set(entity_align.entity_match_variants("Alzheimer's disease"))
+    ad_plain = set(entity_align.entity_match_variants("alzheimer disease"))
+    assert ad_poss & ad_plain
+    pd_curly = set(entity_align.entity_match_variants("Parkinson’s disease"))
+    pd_plain = set(entity_align.entity_match_variants("parkinson disease"))
+    assert pd_curly & pd_plain
+
 
 def test_collect_kg_node_index_all_hops_and_priority():
     df = pd.DataFrame([

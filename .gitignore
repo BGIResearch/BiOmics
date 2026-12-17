@@ -49,3 +49,6 @@ htmlcov/
 
 # Logs
 *.log
+
+# Local rebuttal / working outputs
+modify/

@@ -1067,7 +1067,7 @@ def query_relation(
     # Remove duplicate paths while preserving distinct multi-hop routes.
     available_key_cols = _path_key_columns(combined)
     if available_key_cols:
-        combined = combined.drop_duplicates(subset=available_key_cols)
+        combined = _drop_duplicate_paths(combined, available_key_cols)
 
     print(f"\nTotal unique relations from all batches: {len(combined)}")
     return combined

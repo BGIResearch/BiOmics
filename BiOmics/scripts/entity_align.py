@@ -244,6 +244,10 @@ def entity_match_variants(name: str) -> List[str]:
 
     add_form(base, record_base=True)
 
+    deposs = re.sub(r"\b([A-Za-z]{3,})['’]s\b", r"\1", raw)
+    if deposs != raw:
+        add_form(deposs, record_base=True)
+
     # Bidirectional MeSH comma inversion ("Carcinoma, Pancreatic" <-> "pancreatic carcinoma",
     # and multi-comma terms like "Leukemia, Myeloid, Acute" <-> "acute myeloid leukemia").
     if "," in raw:

@@ -767,5 +767,47 @@ def test_extract_entities_preserves_single_comma_ontology_labels_and_splits_list
     assert _extract_entities_from_text("TP53, EGFR, KRAS") == ["TP53", "EGFR", "KRAS"]
 
 
+def test_query_relation_multibatch_dedup_handles_unhashable_list_columns(monkeypatch):
+    import pandas as pd
+    import querygraph
+
+    row_shared = {
+        "path.0.id": "NCBI:7157",
+        "path.0.name": "TP53",
+        "path.1.relation": "causally_related_to",
+        "path.1.info_source": ["ClinVar"],
+        "path.1.condition": ["Undef"],
+        "path.2.id": "MONDO:0018875",
+        "path.2.name": "Li-Fraumeni syndrome",
+    }
+    row_unique = {
+        "path.0.id": "NCBI:672",
+        "path.0.name": "BRCA1",
+        "path.1.relation": "causally_related_to",
+        "path.1.info_source": ["OMIM"],
+        "path.1.condition": ["Undef"],
+        "path.2.id": "MONDO:0003582",
+        "path.2.name": "hereditary breast ovarian cancer syndrome",
+    }
+
+    def fake_single_batch(**kwargs):
+        src = kwargs["source_entity_set"][0]
+        if src == "TP53":
+            return pd.DataFrame([row_shared])
+        return pd.DataFrame([row_shared, row_unique])
+
+    monkeypatch.setattr(querygraph, "_query_relation_single_batch", fake_single_batch)
+
+    out = querygraph.query_relation(
+        source_entity_set=["TP53", "BRCA1"],
+        source_entity_type="Gene",
+        target_entity_type="Disease",
+        relation="causally_related_to",
+        batch_size=1,
+    )
+    assert len(out) == 2
+    assert set(out["path.2.id"]) == {"MONDO:0018875", "MONDO:0003582"}
+
+
 
 

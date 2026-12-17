@@ -1,5 +1,5 @@
 ---
-name: BiOmics
+name: biomics
 description: "Use when bioinformatics interpretation needs biomedical knowledge-graph evidence combined with automatic keyless real-time literature/clinical-trial supplementation (PubMed, ClinicalTrials.gov v2, Europe PMC, DDG/Bing): query BiOmics-KG relationships and 3-tier-aligned Web+KG fused subgraphs via brick qr, and compose query, ranking, enrichment, graph adaptation, embedding, plotting (including negative/conflict edge styling), and reasoning bricks for tasks such as cell type annotation, trajectory interpretation, proteomics/PTM-aware PPI analysis, enrichment, drug repositioning and clinical feasibility/conflict verification, evidence tracing, and knowledge-graph hypothesis generation. Trigger when the user asks to interpret omics data with a knowledge graph, query biomedical knowledge graph relationships, use brick/BiOmics, analyze proteome or post-translational-modification data with KG evidence, or design customizable brick workflows rather than a fixed pipeline."
 ---
 
