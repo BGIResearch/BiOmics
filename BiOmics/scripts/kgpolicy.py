@@ -241,9 +241,35 @@ QUALITY_WEIGHT = {
     "ontology": 0.82, "integrated_network": 0.68, "predicted_or_text_mined": 0.45,
     "web_literature": 0.45, "web_general": 0.25, "unknown": 0.55,
 }
-SOURCE_HINTS = {"chemical":"drug_target_or_repositioning"}
+SOURCE_HINTS = {"chemical": "drug_target_or_repositioning", "mutation": "disease_gene_or_variant"}
 TARGET_HINTS = {"cell":"cell_marker_annotation", "chemical":"drug_target_or_repositioning", "disease":"disease_gene_or_variant", "phenotype":"disease_gene_or_variant", "pathway":"pathway_function_enrichment", "process":"pathway_function_enrichment", "function":"pathway_function_enrichment", "cell_component":"pathway_function_enrichment", "protein":"ppi_or_protein_complex", "tissue":"anatomy_or_trajectory"}
 RELATION_HINTS = {"marker_of":"cell_marker_annotation", "produce":"cell_marker_annotation", "pharmaco_effect_on":"drug_target_or_repositioning", "causally_related_to":"disease_gene_or_variant", "disease_relation":"disease_gene_or_variant", "participate_in":"pathway_function_enrichment", "functionally_related_to":"pathway_function_enrichment", "interact_with":"ppi_or_protein_complex", "regulated":"regulatory_network", "regulate":"regulatory_network", "develope_into":"anatomy_or_trajectory", "spatially_related_to":"anatomy_or_trajectory"}
+
+_GENOMIC_COORD_RE = re.compile(
+    r"(?<![a-z0-9])chr(?:[0-9]{1,2}|[xy]|mt?)[._:]\d+[._:][acgt]+[._:>/][acgt]+(?![a-z0-9])"
+    r"|(?<![a-z0-9])ens[a-z]*g\d+\.\d+_",
+    re.IGNORECASE,
+)
+_PROTEIN_CHANGE_RE = re.compile(
+    r"\b(?:protein\s+change|amino\s+acid\s+change|aa\s+change|coding\s+change|variant\s+consequence|missense\s+change|hgvsp)\b",
+    re.IGNORECASE,
+)
+_VARIANT_CONTEXT_RE = re.compile(
+    r"\b(?:mutation|variant|snp|snv|indel|substitution|allele|rs\d+|p\.[a-z]|c\.\d+)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_variant_protein_change_query(question: Optional[str], source_type: Optional[str] = None) -> bool:
+    """Detect raw genomic-coordinate or variant protein-change translation questions."""
+    q = str(question or "").strip()
+    if not q:
+        return False
+    if _GENOMIC_COORD_RE.search(q):
+        return True
+    if _PROTEIN_CHANGE_RE.search(q) and (_norm(source_type) == "mutation" or _VARIANT_CONTEXT_RE.search(q)):
+        return True
+    return False
 
 
 def _default_path() -> Path:
@@ -441,6 +467,10 @@ def infer_intent(question: Optional[str] = None, source_type: Optional[str] = No
         if "enrich" in tl and (not target_type or _norm(target_type) in {"pathway", "process", "function", "cell_component"}):
             add("pathway_function_enrichment", 3, f"task={task}")
         if "trajectory" in tl: add("anatomy_or_trajectory", 3, f"task={task}")
+    is_variant_translation = _is_variant_protein_change_query(question, source_type)
+    suppress_ppi_target_hint = _norm(source_type) == "mutation" or is_variant_translation
+    if is_variant_translation:
+        add("disease_gene_or_variant", 2.0, "variant_protein_change_or_genomic_coord")
     if not task and (_norm(source_type) == "chemical" or _norm(target_type) == "chemical"):
         add(
             "drug_target_or_repositioning",
@@ -449,13 +479,18 @@ def infer_intent(question: Optional[str] = None, source_type: Optional[str] = No
         )
     elif _norm(source_type) in SOURCE_HINTS:
         add(SOURCE_HINTS[_norm(source_type)], 2.0, f"source_type={source_type}")
-    add(TARGET_HINTS.get(_norm(target_type), ""), 2.0, f"target_type={target_type}")
+    target_hint = TARGET_HINTS.get(_norm(target_type), "")
+    if target_hint == "ppi_or_protein_complex" and suppress_ppi_target_hint:
+        target_hint = ""
+    add(target_hint, 2.0, f"target_type={target_type}")
     for rel in split_csv(relation):
         add(RELATION_HINTS.get(_norm(rel), ""), 2.5, f"relation={rel}")
     for item in catalog.get("intents", []):
         name = item.get("intent", "")
         if _norm(source_type) and _norm(source_type) == _norm(item.get("source_type")): add(name, 0.3, f"source_type={source_type}")
-        if _norm(target_type) and _norm(target_type) == _norm(item.get("target_type")): add(name, 0.6, f"target_type matches")
+        if _norm(target_type) and _norm(target_type) == _norm(item.get("target_type")):
+            if not (name == "ppi_or_protein_complex" and suppress_ppi_target_hint):
+                add(name, 0.6, f"target_type matches")
         for kw in item.get("keywords", []):
             if str(kw).casefold() in text: add(name, 1.0, f"keyword={kw}")
     if not scores:
@@ -564,6 +599,12 @@ def select_kg_policy(question: Optional[str] = None, source_type: Optional[str] 
     warnings = []
     if broad:
         warnings.append("Broad query risk: add --tt, -r, --info-source, or explicit target.")
+    if _is_variant_protein_change_query(question, source_type):
+        warnings.append(
+            "Raw genomic-coordinate to amino-acid (protein change) translation is a sequence/transcript "
+            "annotation task typically not stored in KG PPI or disease edges. Use Ensembl VEP, Mutalyzer, "
+            "or a version-matched reference genome GTF+FASTA (verify assembly version, e.g., GRCm38 vs GRCm39)."
+        )
     if relation_aliases:
         warnings.append(f"Resolved relation aliases: {relation_aliases}")
     if unknown_relations:

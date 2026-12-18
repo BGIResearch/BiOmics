@@ -823,3 +823,47 @@ def test_canonicalize_info_sources_collapses_case_variants_without_breaking_raw_
         )["info_sources"]
         == ["DrugBank"]
     )
+
+
+def test_mutation_protein_change_does_not_route_to_ppi():
+    q = "What is the protein change in this mutation: ENSMUSG00000020181.18_Nav3.chr10.109824664.G.C ?"
+    for st, tt in [
+        ("Mutation", "Protein"),
+        ("Gene", "Protein"),
+        (None, "Protein"),
+        ("Mutation", None),
+    ]:
+        policy = select_kg_policy(
+            question=q,
+            source_type=st,
+            target_type=tt,
+            kg_policy="auto",
+        )
+        assert policy["intent"] == "disease_gene_or_variant"
+        assert policy["intent"] != "ppi_or_protein_complex"
+        assert policy["intent_confidence"] >= 0.25
+        assert "BioGRID" not in policy["primary_info_sources"]
+        assert "IntAct" not in policy["primary_info_sources"]
+        assert not any(
+            "biogrid" in src.casefold() or "intact" in src.casefold()
+            for src in policy["primary_info_sources"]
+        )
+        assert any("Ensembl VEP" in w and "Mutalyzer" in w for w in policy["warnings"])
+
+
+def test_regular_ppi_queries_still_route_to_ppi():
+    p1 = select_kg_policy(
+        question="EGFR interaction partners",
+        source_type="Protein",
+        target_type="Protein",
+        kg_policy="auto",
+    )
+    p2 = select_kg_policy(
+        question="TP53 binding proteins",
+        source_type=None,
+        target_type="Protein",
+        kg_policy="auto",
+    )
+    assert p1["intent"] == "ppi_or_protein_complex"
+    assert p2["intent"] == "ppi_or_protein_complex"
+
