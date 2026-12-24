@@ -730,3 +730,11 @@ brick plan --help
 - Weak evidence is capped during scoring/ranking and is marked `review_required=True`.
 - Reports must surface `edge_support_class`, `evidence_strength`, `source_quality`, `condition`, `relation_confidence`, and `edge_review_note` when present.
 - Multi-hop query outputs are normalized one edge per hop, preserving `path_id`, `path_hops`, `edge_index`, and `edge_position`.
+
+## Entity Grounding & Synthesis Completeness
+
+When synthesizing biomedical answers for target mechanisms, signaling pathways, or drug-trial evaluations:
+
+1. **Canonical Gene/Protein Identifiers**: For every core molecular target, receptor, ligand, enzyme, or biomarker discussed in the conclusion, verify and preserve canonical database identifiers retrieved via `brick`/NCBI/UniProt (e.g., Entrez Gene ID, Ensembl Gene ID, and/or UniProt accession) in the final response rather than citing only publication PMIDs or trial NCTs.
+2. **Signaling-Axis Integrity**: When describing receptor–ligand interactions or checkpoint pathways, verify and retain retrieved primary and secondary ligands, paired co-receptors, intracellular signaling motifs, and core molecular binding/dimerization mechanisms rather than dropping secondary components during prose compression.
+3. **Regulatory Milestone Fidelity**: When summarizing clinical trials across Phase I–III development for investigational or approved therapies, explicitly retain retrieved regulatory milestones (such as Breakthrough Therapy Designation, Accelerated Approval, or EMA approval/non-approval status) alongside primary endpoint outcomes.
