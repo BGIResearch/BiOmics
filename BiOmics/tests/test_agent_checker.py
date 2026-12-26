@@ -118,6 +118,36 @@ def test_co_mentioned_requires_original_relation_and_info_source(tmp_path):
     assert has_failed(results)
 
 
+def test_max_hops_checks_rows_beyond_first_500(tmp_path):
+    path = tmp_path / "paths.csv"
+    pd.DataFrame({"path_hops": [1] * 500 + [4]}).to_csv(path, index=False)
+    results = run_artifact_validators(path, ["max_hops_respected"])
+    assert has_failed(results)
+    assert "observed 4 hops" in results[0].message
+
+
+def test_max_hops_tracks_highest_value_across_chunks(tmp_path):
+    path = tmp_path / "paths.csv"
+    pd.DataFrame({"path_hops": [4] + [1] * 10_000 + [5]}).to_csv(path, index=False)
+    results = run_artifact_validators(path, ["max_hops_respected"])
+    assert has_failed(results)
+    assert "observed 5 hops" in results[0].message
+    allowed = run_artifact_validators(
+        path, ["max_hops_respected"], validator_args={"max_hops_respected": {"max_hops": 5}}
+    )
+    assert not has_failed(allowed)
+
+
+def test_max_hops_still_infers_depth_from_path_columns(tmp_path):
+    path = tmp_path / "paths.csv"
+    pd.DataFrame([{"path.1.relation": "a", "path.3.relation": "b"}]).to_csv(path, index=False)
+    results = run_artifact_validators(
+        path, ["max_hops_respected"], validator_args={"max_hops_respected": {"max_hops": 1}}
+    )
+    assert has_failed(results)
+    assert "observed 2 hops" in results[0].message
+
+
 def test_brickplan_can_emit_agent_plan_and_agent_check_plan_accepts_it(tmp_path):
     genes = tmp_path / "genes.txt"
     genes.write_text("TP53\nEGFR\n", encoding="utf-8")
