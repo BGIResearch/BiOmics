@@ -567,13 +567,19 @@ def _validator_max_hops_respected(path: Path, args: dict[str, Any]) -> Validator
     max_hops = int(args.get("max_hops", 3))
     if path.suffix.lower() != ".csv":
         return ValidatorResult("max_hops_respected", "passed", "non-CSV artifact skipped")
-    df = pd.read_csv(path, nrows=500)
-    if "path_hops" in df.columns:
-        observed = pd.to_numeric(df["path_hops"], errors="coerce").max()
-        observed = int(observed) if pd.notna(observed) else 1
+    columns = pd.read_csv(path, nrows=0).columns
+    if "path_hops" in columns:
+        # An over-limit path can occur anywhere in the file. Read only this column.
+        observed = None
+        with pd.read_csv(path, usecols=["path_hops"], chunksize=10_000) as chunks:
+            for chunk in chunks:
+                peak = pd.to_numeric(chunk["path_hops"], errors="coerce").max()
+                if pd.notna(peak) and (observed is None or peak > observed):
+                    observed = peak
+        observed = int(observed) if observed is not None else 1
     else:
         path_indices = []
-        for column in df.columns:
+        for column in columns:
             match = re.match(r"path\.(\d+)\.", str(column))
             if match:
                 path_indices.append(int(match.group(1)))
